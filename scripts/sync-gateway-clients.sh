@@ -57,6 +57,9 @@ preserve_mode() {
 # Stage and validate both patches before replacing either file. Temporary
 # files live beside their targets for atomic rename, even on a separate /home.
 if [[ "$bootstrap" == true || -f "$oc" ]]; then
+  if [[ "$bootstrap" == true ]]; then
+    mkdir -p "$(dirname "$oc")"
+  fi
   oc="$(config_target "$oc")"
   oc_tmp="$(mktemp "$oc.XXXXXXXX")"
   src="$oc"

@@ -15,6 +15,8 @@ def efforts($name; $info):
      // {}) as $entry
   | [$entry.reasoning_options[]? | select(.type == "effort") | .values[]?
      | select(type == "string")] as $levels
+  # An explicit denial on this route overrides cached effort levels, which
+  # may come from another provider serving the same model.
   | if $info.supports_reasoning == false then []
     elif ($levels | length) > 0 then $levels
     elif $info.supports_reasoning == true then ["low", "medium", "high"]

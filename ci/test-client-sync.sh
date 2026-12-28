@@ -6,7 +6,7 @@ trap 'rm -rf "$home"' EXIT
 export HOME="$home" PATH="$home/bin:$PATH"
 oc="$home/.config/opencode/opencode.json"
 dsh="$home/.local/share/lavasec/dsh/home/cordis.patch.yml"
-mkdir -p "$home/bin" "$home/.config/lavasec" "$(dirname "$oc")" "$(dirname "$dsh")"
+mkdir -p "$home/bin" "$home/.config/lavasec" "$(dirname "$dsh")"
 printf sentinel > "$home/.config/lavasec/gateway-key"
 cat > "$home/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
@@ -28,6 +28,9 @@ cat > "$home/reply" <<'JSON'
 JSON
 sync_clients() { bash scripts/sync-gateway-clients.sh "$@"; }
 [[ -z "$(sync_clients)" && ! -f "$oc" && ! -f "$dsh" ]]
+[[ ! -d "$(dirname "$oc")" ]]
+[[ "$(sync_clients --bootstrap-opencode)" == opencode-web ]]
+[[ -f "$oc" ]]
 echo '{"theme":"user","provider":{"other":{"name":"other"}}}' > "$oc"
 [[ "$(sync_clients --bootstrap-opencode)" == opencode-web ]]
 jq -e '.theme == "user" and .provider.other.name == "other" and
@@ -72,6 +75,13 @@ jq -e '.provider["lava-gateway"].models["openrouter/vendor/a"] |
   .limit.context == 255000 and (.variants | keys) == ["max", "minimal"]' "$oc" >/dev/null
 jq -e '.[0].insert[0].config.models[1].contextWindow == 255000' "$dsh" >/dev/null
 [[ -z "$(sync_clients)" ]]
+# The gateway can disable reasoning even if another provider offers levels.
+jq '(.data[] | select(.model_name == "openrouter/vendor/a" and .model_info.lava_discovered == true)
+     | .model_info.supports_reasoning) = false' "$home/reply" > "$home/updated"
+mv "$home/updated" "$home/reply"
+[[ "$(sync_clients)" == opencode-web ]]
+jq -e '.provider["lava-gateway"].models["openrouter/vendor/a"] |
+  has("variants") | not' "$oc" >/dev/null
 cp "$oc" "$home/before"
 echo '{"data":[]}' > "$home/reply"
 if sync_clients 2>/dev/null; then exit 1; fi

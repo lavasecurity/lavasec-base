@@ -19,8 +19,6 @@ if [[ ! "$OLLAMA_BASE" =~ ^https?://([A-Za-z0-9_.-]+|\[[a-fA-F0-9:]+\])(:[0-9]{1
   echo '30-gateway: OLLAMA_BASE must be an HTTP(S) base URL without credentials, query or fragment' >&2
   exit 1
 fi
-# shellcheck source=scripts/catalog-cache.sh
-source "${REPO_DIR}/scripts/catalog-cache.sh"
 
 # Pinned by default, because this script is also the key add/rotate workflow:
 # every re-run pip-installs, so an unpinned floor silently upgrades a box that
@@ -60,6 +58,19 @@ if [ -n "${REFRESH_ONLY}" ] && [ ! -x /opt/lavasec/venv/bin/litellm ]; then
   echo "30-gateway: GATEWAY_REFRESH_ONLY set but /opt/lavasec/venv has no litellm — run a full (non-refresh) bootstrap" >&2
   exit 1
 fi
+
+# Serialize manual installs and timer runs from discovery through rollback
+# and client sync. The directory inode survives replacement of the catalog.
+if [[ -z "$REFRESH_ONLY" ]]; then
+  sudo install -d -m 755 /opt/lavasec
+fi
+exec 9</opt/lavasec
+if ! flock -w 300 9; then
+  echo '30-gateway: could not acquire the gateway update lock' >&2
+  exit 1
+fi
+# shellcheck source=scripts/catalog-cache.sh
+source "${REPO_DIR}/scripts/catalog-cache.sh"
 
 install_refresh_unit() {
   local target=/opt/lavasec/catalog-refresh file refresh_unit
@@ -116,7 +127,6 @@ if [ -z "${REFRESH_ONLY}" ]; then
   if ! id -u lavasec >/dev/null 2>&1; then
     sudo useradd --system --user-group --home-dir /var/lib/lavasec --shell /usr/sbin/nologin lavasec
   fi
-  sudo install -d -m 755 /opt/lavasec
   if [ ! -x /opt/lavasec/venv/bin/pip ]; then
     sudo python3 -m venv /opt/lavasec/venv
   fi
@@ -302,6 +312,8 @@ EOF
         echo "      api_base: \"${base}\""
       fi
       if [ -n "${keyvar}" ]; then
+        # LiteLLM 1.94.3 takes the key from this credential, while model
+        # and api_base select the protocol even for DeepSeek vision.
         echo "      litellm_credential_name: ${prefix}"
       else
         echo "      api_key: \"none\""
