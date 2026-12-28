@@ -10,7 +10,7 @@ def efforts($name; $info):
   | ($name | split("/")) as $parts
   | ($parts[1:] | join("/")) as $id
   | ($db[$parts[0]].models[$id]
-     // (if $parts[0] == "ollama" then $db["ollama-cloud"].models[$id] end)
+     // (if $parts[0] == "ollama" then $db["ollama-cloud"].models[$id] else null end)
      // first($db[] | .models[$name] // empty)
      // {}) as $entry
   | [$entry.reasoning_options[]? | select(.type == "effort") | .values[]?

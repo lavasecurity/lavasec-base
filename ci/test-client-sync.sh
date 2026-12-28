@@ -43,6 +43,31 @@ jq -e '.[1].id == "user" and (.[0].insert[0].config.models | length == 2 and
   .[1].contextWindow == 250000)' "$dsh" >/dev/null
 if grep -q sentinel "$oc" "$dsh"; then exit 1; fi
 [[ -z "$(sync_clients)" ]]
+# Keep links into a dotfiles tree and the target permissions when both
+# client projections change. Exercise a relative link and an absolute link.
+mkdir -p "$home/dot files" "$home/.cache/opencode"
+mv "$oc" "$home/dot files/open.json"
+mv "$dsh" "$home/dot files/dsh.yml"
+ln -s "../../dot files/open.json" "$oc"
+ln -s "$home/dot files/dsh.yml" "$dsh"
+chmod 640 "$oc"
+chmod 644 "$dsh"
+# Only a different provider has the exact full gateway ID in models.dev.
+echo '{"other":{"models":{"openrouter/vendor/a":{"reasoning_options":[{"type":"effort","values":["minimal","max"]}]}}}}' > "$home/.cache/opencode/models.json"
+sed 's/250000/255000/' "$home/reply" > "$home/updated"
+mv "$home/updated" "$home/reply"
+[[ "$(sync_clients)" == $'opencode-web\ndsh-web' ]]
+[[ -L "$oc" ]]
+[[ -L "$dsh" ]]
+python3 - "$oc" "$dsh" <<'PYTHON'
+from pathlib import Path
+from sys import argv
+assert [Path(path).stat().st_mode & 0o777 for path in argv[1:]] == [0o640, 0o644]
+PYTHON
+jq -e '.provider["lava-gateway"].models["openrouter/vendor/a"] |
+  .limit.context == 255000 and (.variants | keys) == ["max", "minimal"]' "$oc" >/dev/null
+jq -e '.[0].insert[0].config.models[1].contextWindow == 255000' "$dsh" >/dev/null
+[[ -z "$(sync_clients)" ]]
 cp "$oc" "$home/before"
 echo '{"data":[]}' > "$home/reply"
 if sync_clients 2>/dev/null; then exit 1; fi
@@ -51,4 +76,8 @@ echo '{"data":[{"model_name":"ollama/new","model_info":{"mode":"chat"}}]}' > "$h
 echo 'invalid' > "$dsh"
 if sync_clients 2>/dev/null; then exit 1; fi
 cmp "$oc" "$home/before"
+# Bootstrap must not silently turn a dangling link into a regular file.
+rm "$home/dot files/open.json"
+if sync_clients --bootstrap-opencode 2>/dev/null; then exit 1; fi
+[[ -L "$oc" ]]
 echo "Client catalog checks passed"

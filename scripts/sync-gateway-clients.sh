@@ -31,9 +31,33 @@ header = "Authorization: Bearer $(cat "$key")"
 EOF
   jq -e --slurpfile md "$cache" -f "$repo/config/clients/models.jq" > "$models"
 
+# Resolve dotfile links before choosing the staging directory. Refuse to
+# replace dangling links or special files during a fresh bootstrap.
+config_target() {
+  if [[ -f "$1" ]]; then
+    realpath "$1"
+  elif [[ ! -e "$1" && ! -L "$1" ]]; then
+    printf '%s\n' "$1"
+  else
+    echo "Expected a regular client config at $1" >&2
+    return 1
+  fi
+}
+
+# New configs keep mktemp's 0600. Copy the existing target's permissions
+# only after rendering the patch. Support both GNU and BSD stat.
+preserve_mode() {
+  local mode
+  if [[ -s "$2" && -f "$1" ]]; then
+    mode="$(stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1")"
+    chmod "$mode" "$2"
+  fi
+}
+
 # Stage and validate both patches before replacing either file. Temporary
 # files live beside their targets for atomic rename, even on a separate /home.
 if [[ "$bootstrap" == true || -f "$oc" ]]; then
+  oc="$(config_target "$oc")"
   oc_tmp="$(mktemp "$oc.XXXXXXXX")"
   src="$oc"
   [[ -e "$oc" ]] || src=/dev/null
@@ -55,6 +79,7 @@ fi
 # DSH's deployment-owned home overlay is JSON (a YAML subset). Leave user
 # profile overlays, selected model, session history and other inserts alone.
 if [[ "$bootstrap" == false && -f "$dsh" ]]; then
+  dsh="$(config_target "$dsh")"
   dsh_tmp="$(mktemp "$dsh.XXXXXXXX")"
   jq -s --arg base "$base" --slurpfile models "$models" '
     if length == 1 and (.[0] | type) == "array" then .[0]
@@ -72,6 +97,8 @@ if [[ "$bootstrap" == false && -f "$dsh" ]]; then
              else {} end)))
     | select(. != $old)' "$dsh" > "$dsh_tmp"
 fi
+preserve_mode "$oc" "$oc_tmp"
+preserve_mode "$dsh" "$dsh_tmp"
 if [[ -s "$oc_tmp" ]]; then
   mv "$oc_tmp" "$oc"
   echo opencode-web
