@@ -6,11 +6,9 @@ set -euo pipefail
 # an {env:LITELLM_MASTER_KEY} reference, resolved at runtime from the
 # gateway-key file (never a literal secret on disk here).
 #
-# Model list + round-trip model are derived from the provider keys this
-# box actually has (same ladder as 40-pi.sh), so a box keyed for any one
-# provider works.
+# Use the same catalog projection on bootstrap and scheduled refresh.
 
-ENV_FILE=/etc/lavasec/lavasec.env
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 KEY_FILE="${HOME}/.config/lavasec/gateway-key"
 OC_CONFIG_DIR="${HOME}/.config/opencode"
 
@@ -29,7 +27,7 @@ OC_BIN_DIR="${OC_PREFIX}/bin"
 export PATH="${OC_BIN_DIR}:${PATH}"
 
 if [ ! -s "${KEY_FILE}" ]; then
-  echo "55-opencode: missing ${KEY_FILE} — run scripts/40-pi.sh first" >&2
+  echo "55-opencode: missing ${KEY_FILE} — run the gateway client setup first" >&2
   exit 1
 fi
 
@@ -68,150 +66,6 @@ if ! "${OC_BIN_DIR}/opencode" --version >/dev/null 2>&1; then
 fi
 echo "55-opencode: opencode $(opencode --version 2>/dev/null | head -1)"
 
-# which providers does this box have keys for? (echo names only, never values)
-configured="$(sudo sh -c ". ${ENV_FILE} && \
-  { [ -n \"\${DEEPSEEK_API_KEY:-}\" ]   && echo deepseek; \
-    [ -n \"\${OPENROUTER_API_KEY:-}\" ] && echo openrouter; \
-    [ -n \"\${NEURALWATT_API_KEY:-}\" ] && echo neuralwatt; \
-    [ -n \"\${SYNTHETIC_API_KEY:-}\" ] && echo synthetic; \
-    [ -n \"\${ANTHROPIC_API_KEY:-}\" ]  && echo anthropic; \
-    [ -n \"\${OPENAI_API_KEY:-}\" ]     && echo openai; \
-    [ -n \"\${OPENCODE_API_KEY:-}\" ]   && echo opencode-zen opencode-go; \
-    [ -n \"\${OLLAMA_API_KEY:-}\" ]     && echo ollama; :; }")"
-if [ -z "${configured}" ]; then
-  echo "55-opencode: no provider key in ${ENV_FILE} — add one and re-run" >&2
-  exit 1
-fi
-
-# Model list comes from the gateway's own catalog (/model/info) — the same
-# source pi's extension uses — so opencode sees every routable model, with
-# real context/output limits, and new ones appear without editing this
-# script. Falls back to one model per configured provider if the gateway
-# is unreachable.
-# Fetch from the gateway without putting the key in any argv: curl -K
-# reads the auth header from a 0600 config file (/proc/<pid>/cmdline is
-# world-readable, so -H "Authorization: ..." would expose it).
-gw_get() {  # $1 = path
-  local cfg rc
-  cfg="$(mktemp)"
-  chmod 600 "${cfg}"
-  cat > "${cfg}" <<EOF
-header = "Authorization: Bearer $(cat "${KEY_FILE}")"
-EOF
-  curl -fsS --max-time 15 -K "${cfg}" "http://127.0.0.1:4000$1"
-  rc=$?
-  rm -f "${cfg}"
-  return ${rc}
-}
-
-# Reasoning-effort variants: opencode renders an effort selector (and T3
-# Code its effort toggle) ONLY from `variants` in this config — for
-# config-defined models it derives nothing from models.dev or the gateway.
-# Source exact per-model effort values from opencode's models.dev cache
-# (the same reasoning_options derivation opencode itself applies to its
-# built-in providers); fall back to the generic low/medium/high set when
-# the gateway's /model/info only says supports_reasoning. No enumerable
-# metadata exists for speed tiers or temperature values (models.dev has
-# none; litellm's per-effort flags are unset and its service_tier entry in
-# supported_openai_params is a generic openai-route default, not per-model
-# truth), so no other variant kinds are generated.
-# (--slurpfile, not --argjson: the cache is multi-MB, over the 128 KiB
-# single-argv limit; missing/unreadable cache degrades to an empty db)
-md_cache="${HOME}/.cache/opencode/models.json"
-md_slurp=/dev/null   # slurping /dev/null yields [] — the empty-db case
-if jq -e 'type == "object"' "${md_cache}" >/dev/null 2>&1; then
-  md_slurp="${md_cache}"
-fi
-
-models_json="$(gw_get /model/info 2>/dev/null \
-  | jq --slurpfile md "${md_slurp}" '
-      def mddb: ($md[0] // {});
-      def mdentry($name):
-        ($name | split("/")) as $seg
-        | (if ($seg | length) > 1 then
-            ($seg[0]) as $h | ($seg[1:] | join("/")) as $t
-            | (mddb[$h].models[$t]
-              // (if $h == "ollama" then mddb["ollama-cloud"].models[$t] else null end))
-          else null end)
-          // ([ mddb | to_entries[] | .value.models[$name] // empty ] | first)
-          // null;
-      [.data[]
-        | select((.model_info.mode // "chat") == "chat")
-        | select(.model_name | contains("*") | not)]
-        | unique_by(.model_name)
-        | map(. as $m
-          | (mdentry($m.model_name)) as $e
-          | ([$e.reasoning_options[]? | select(.type == "effort") | .values[]?]) as $exact
-          | (if ($exact | length) > 0 then $exact
-             elif ($m.model_info.supports_reasoning // false) then ["low", "medium", "high"]
-             else [] end) as $efforts
-          | { ($m.model_name): ({
-                name: (.model_name + " (gateway)"),
-                limit: {
-                  context: ($m.model_info.max_input_tokens // 128000),
-                  output: ($m.model_info.max_output_tokens // 8192)
-                } }
-              + (if ($efforts | length) > 0 then
-                   { variants: (reduce $efforts[] as $v ({}; .[$v] = { reasoningEffort: $v })) }
-                 else {} end)) })
-        | add // {}' 2>/dev/null || echo '{}')"
-
-fallback_for() {  # provider -> one representative model id
-  case "$1" in
-    deepseek)   echo "deepseek/deepseek-chat" ;;
-    openrouter) echo "openrouter/openai/gpt-4o-mini" ;;
-    neuralwatt) echo "neuralwatt/qwen3.6-35b" ;;
-    synthetic)  echo "synthetic/syn:small:text" ;;
-    anthropic)  echo "anthropic/claude-haiku-4-5" ;;
-    openai)     echo "openai/gpt-4o-mini" ;;
-    opencode-go)  echo "opencode-go/deepseek-v4-flash" ;;
-    opencode-zen) echo "opencode-zen/claude-haiku-4-5" ;;
-    ollama)     printf '%s' "${models_json}" | jq -r '[keys[] | select(startswith("ollama/"))][0] // empty' ;;
-  esac
-}
-if [ "$(printf '%s' "${models_json}" | jq 'length')" -eq 0 ]; then
-  echo "55-opencode: gateway catalog unavailable — falling back to one model per configured provider" >&2
-  for provider in ${configured}; do
-    id="$(fallback_for "${provider}")"
-    models_json="$(printf '%s' "${models_json}" | jq --arg id "${id}" \
-      '. + {($id): {name: ($id + " (gateway)"), limit: {context: 128000, output: 8192}}}')"
-  done
-fi
-
-# round-trip model: first configured provider that the catalog actually
-# offers (keeps the check aligned with this box's keys). OpenCode shares one
-# key across two independently entitled plans — pick the PAYG/Zen route first,
-# keeping the Go route as a fallback so a Go-only account still round-trips.
-check_model=""
-check_fallback=""
-for provider in ${configured}; do
-  id="$(fallback_for "${provider}")"
-  if [ "$(printf '%s' "${models_json}" | jq --arg id "${id}" 'has($id)')" = "true" ]; then
-    check_model="${id}"
-    case "${provider}" in
-      opencode-zen) check_fallback="opencode-go/deepseek-v4-flash" ;;
-      opencode-go)  check_fallback="opencode-zen/claude-haiku-4-5" ;;
-    esac
-    break
-  fi
-done
-if [ -z "${check_model}" ]; then
-  check_model="$(printf '%s' "${models_json}" | jq -r 'keys[0] // empty')"
-fi
-CHECK_MODEL="${OC_CHECK_MODEL:-${check_model}}"
-# an explicit OC_CHECK_MODEL disables auto-fallback to another model
-if [ -n "${OC_CHECK_MODEL:-}" ]; then
-  CHECK_FALLBACK_MODEL=""
-else
-  CHECK_FALLBACK_MODEL="${check_fallback}"
-fi
-if [ -z "${CHECK_MODEL}" ]; then
-  echo "55-opencode: no usable model in the gateway catalog — check scripts/30-gateway.sh" >&2
-  exit 1
-fi
-
-# config OWNED by this script (box-staged; per-project opencode.json can
-# still override locally)
 mkdir -p "${OC_CONFIG_DIR}"
 # Repair a box already broken by the OLD root postinstall (pre-user-prefix
 # installs ran verifyBinary() as root, creating root-owned dirs here):
@@ -223,24 +77,26 @@ if [ ! -w "${OC_CONFIG_DIR}" ]; then
   sudo chown -R "$(id -u):$(id -g)" "${OC_CONFIG_DIR}"
 fi
 
-# --slurpfile, NOT --argjson: a single argv string is capped at 128 KiB
-# (MAX_ARG_STRLEN), which this catalog exceeds somewhere past ~500 models --
-# jq then dies with "Argument list too long". Same lesson as the credential
-# rule: keep bulk data out of argv and hand it over as a file.
-models_file="$(mktemp)"
-trap 'rm -f "${models_file}"' EXIT
-printf '%s' "${models_json}" > "${models_file}"
-jq -n --slurpfile models "${models_file}" '{
-  "$schema": "https://opencode.ai/config.json",
-  provider: {
-    "lava-gateway": {
-      npm: "@ai-sdk/openai-compatible",
-      name: "Lava Gateway",
-      options: { baseURL: "http://127.0.0.1:4000/v1", apiKey: "{env:LITELLM_MASTER_KEY}" },
-      models: $models[0]   # slurpfile wraps the document in an array
-    }
-  }
-}' > "${OC_CONFIG_DIR}/opencode.json"
+bash "$REPO_DIR/scripts/sync-gateway-clients.sh" --bootstrap-opencode >/dev/null
+
+# Pick only models that the current catalog actually advertises. Zen and
+# Go share a key but are independently entitled. Try the other plan if the
+# first fails unless the operator requested a specific smoke-test model.
+CHECK_MODEL="${OC_CHECK_MODEL:-}"
+CHECK_FALLBACK_MODEL=""
+if [[ -z "$CHECK_MODEL" ]]; then
+  candidates="$(jq -er '
+    .provider["lava-gateway"].models | keys as $ids
+    | def plan($name): first($ids[] | select(startswith($name + "/"))) // "";
+    (["deepseek/deepseek-flash", "deepseek/deepseek-chat", "openrouter/openai/gpt-4o-mini",
+      "neuralwatt/qwen3.6-35b", "synthetic/syn:small:text", "anthropic/claude-haiku-4-5",
+      "openai/gpt-4o-mini", "opencode-zen/claude-haiku-4-5", "opencode-go/deepseek-v4.1-flash"]
+     | map(select(. as $id | $ids | index($id))) | .[0] // $ids[0]) as $model
+    | [$model, (if ($model | startswith("opencode-zen/")) then plan("opencode-go")
+                elif ($model | startswith("opencode-go/")) then plan("opencode-zen")
+                else "" end)] | @tsv' "$OC_CONFIG_DIR/opencode.json")"
+  IFS=$'\t' read -r CHECK_MODEL CHECK_FALLBACK_MODEL <<< "$candidates"
+fi
 
 # round-trip: a real completion opencode → gateway → provider.
 # success = exit 0 AND sentinel (the prompt contains the sentinel, so

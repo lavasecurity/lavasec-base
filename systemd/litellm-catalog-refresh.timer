@@ -1,0 +1,21 @@
+# Installed by scripts/30-gateway.sh alongside a generated
+# litellm-catalog-refresh.service (its ExecStart embeds this checkout's path).
+#
+# Every 6h, re-fetch each provider's /models and rewrite the catalog. The
+# service runs 30-gateway.sh with GATEWAY_REFRESH_ONLY=1, so the gateway only
+# restarts when the catalog actually changed (and rolls back if the new one
+# fails to serve) — most ticks are a no-op.
+#
+# Opt out at bootstrap with LITELLM_REFRESH_TIMER=off.
+[Unit]
+Description=Refresh LiteLLM model catalog every 6h
+
+[Timer]
+OnBootSec=15min
+OnCalendar=*-*-* 00/6:00:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=litellm-catalog-refresh.service
+
+[Install]
+WantedBy=timers.target

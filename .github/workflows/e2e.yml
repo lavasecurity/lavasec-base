@@ -39,6 +39,7 @@ jobs:
     timeout-minutes: 30
     env:
       MOCK_PORT: "8899"
+      LITELLM_REFRESH_TIMER: "off"
       # Load-bearing, not padding: the pipefail/SIGPIPE regression class only
       # reproduces above the 64 KiB pipe buffer. The assertion step below
       # fails if this stops being enough, so the guard can't rot quietly.
@@ -236,6 +237,9 @@ jobs:
             rm -f "${out}"
           }
 
+          req '/model/info' http://127.0.0.1:4000/model/info | jq -e --argjson n "${MOCK_MODEL_COUNT}" '
+            (.data | length) == $n and all(.data[];
+              .litellm_params.litellm_credential_name == "ollama" and .model_info.lava_discovered == true)' >/dev/null
           models="$(req '/v1/models' http://127.0.0.1:4000/v1/models)"
 
           # Exact count: catches routes silently dropped or duplicated by the

@@ -17,7 +17,7 @@ jobs:
 
       - name: shell syntax + shellcheck
         run: |
-          bash -n bootstrap.sh scripts/*.sh
+          for f in bootstrap.sh scripts/*.sh; do bash -n "$f"; done
           shellcheck bootstrap.sh scripts/*.sh
 
       - name: config sanity
@@ -31,6 +31,10 @@ jobs:
           EOF
           grep -qE "^lavasecurity/lavasec-base$" config/repos.txt
           python3 ci/test-eval-ingress.py
+          python3 ci/test-provider-catalog.py
+          python3 ci/test-gateway-session.py
+          bash ci/test-catalog-cache.sh
+          bash ci/test-client-sync.sh
 
       - name: no credential-bearing curl options
         run: |
