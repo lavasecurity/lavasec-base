@@ -208,6 +208,14 @@ Only changed client services that are already running restart. Reopening
 DSH may require its new login link after a restart. User profiles and
 selected models are preserved. An unchanged refresh repairs stale client lists.
 
+The refresh copies provider-declared effort levels into LiteLLM's
+`model_info.reasoning_effort_levels`. DSH shows these under **Effort** in
+the model picker. Leaving the choice unset preserves the provider default.
+DSH omits Off because its adapter would send `none` even on requests
+without a selection. A reasoning flag alone does not create a DSH selector.
+OpenCode prefers the same declared levels and keeps its existing fallback
+when a provider publishes no list.
+
 ```bash
 sudo systemctl start litellm-catalog-refresh.service
 systemctl list-timers litellm-catalog-refresh.timer

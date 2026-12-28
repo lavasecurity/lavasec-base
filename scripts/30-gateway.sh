@@ -20,12 +20,9 @@ if [[ ! "$OLLAMA_BASE" =~ ^https?://([A-Za-z0-9_.-]+|\[[a-fA-F0-9:]+\])(:[0-9]{1
   exit 1
 fi
 
-# Pinned by default, because this script is also the key add/rotate workflow:
-# every re-run pip-installs, so an unpinned floor silently upgrades a box that
-# was working. litellm 1.95.0's management_v1 imports fastapi's
-# get_flat_dependant, removed in fastapi 0.140.7 — the service then crash-loops
-# at startup with an ImportError. Bump this only after a green e2e run.
-LITELLM_VERSION="${LITELLM_VERSION-1.94.3}"
+# Key rotation re-runs this installer. Pin the tested proxy so rotating a
+# key cannot also change how gateway routes handle reasoning and images.
+LITELLM_VERSION="${LITELLM_VERSION-1.115.1}"
 
 # Refresh-only mode is the 6h timer's path. It must never install (so it
 # cannot crash-loop the live gateway on a bad pip run) and must never restart
@@ -287,7 +284,7 @@ EOF
   # \x1f (unit separator), NOT tab: tab is IFS *whitespace*, so bash
   # collapses runs of it and empty fields shift every later value into the
   # wrong variable (observed: cache price landing in max_output_tokens)
-  while IFS=$'\x1f' read -r id in_cost out_cost ctx max_out cache_r cache_w vision reasoning tools; do
+  while IFS=$'\x1f' read -r id in_cost out_cost ctx max_out cache_r cache_w vision reasoning tools efforts; do
     [ -n "${id}" ] || continue
     case "${id}" in *'"'*|*'*'*) continue ;; esac   # skip ids we can't quote safely
     # A native provider whose client flattens list content (DeepSeek) drops
@@ -312,7 +309,7 @@ EOF
         echo "      api_base: \"${base}\""
       fi
       if [ -n "${keyvar}" ]; then
-        # LiteLLM 1.94.3 takes the key from this credential, while model
+        # LiteLLM takes the key from this credential, while model
         # and api_base select the protocol even for DeepSeek vision.
         echo "      litellm_credential_name: ${prefix}"
       else
@@ -330,6 +327,13 @@ EOF
       emit_cost cache_creation_input_token_cost "${cache_w}"
       case "${model_vision}" in true) echo "      supports_vision: true" ;; esac
       case "${reasoning}" in true) echo "      supports_reasoning: true" ;; esac
+      # catalog.jq emits only a JSON array of allowlisted LiteLLM levels.
+      if [[ -n "$efforts" ]]; then
+        echo "      reasoning_effort_levels: $efforts"
+        # /model/info may fill an undeclared list from another deployment
+        # of openai/<id>. Let clients verify which route supplied the list.
+        echo "      lava_effort_source: \"${prefix}/${id}\""
+      fi
       case "${tools}" in true|false) echo "      supports_function_calling: ${tools}" ;; esac
     } >> "${catalog_fragment}"
     count=$((count + 1))

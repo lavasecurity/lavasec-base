@@ -75,7 +75,7 @@ if [[ "$bootstrap" == true || -f "$oc" ]]; then
             npm: "@ai-sdk/openai-compatible", name: "Lava Gateway",
             options: {baseURL: $base, apiKey: "{env:LITELLM_MASTER_KEY}"}})
       else select(.provider["lava-gateway"].options.baseURL == $base) end
-    | .provider["lava-gateway"].models = $models[0]
+    | .provider["lava-gateway"].models = ($models[0] | map_values(del(.effortLevels)))
     | select(. != $old)' "$src" > "$oc_tmp"
 fi
 

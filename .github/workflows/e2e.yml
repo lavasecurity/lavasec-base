@@ -303,12 +303,19 @@ jobs:
           [ "${dupes}" = "0" ] || { echo "gateway lists ${dupes} duplicated model ids" >&2; exit 1; }
 
           # A real completion through the gateway, asserting the sentinel round-trips.
-          model="$(printf '%s' "${models}" | jq -r '[.data[].id | select(startswith("ollama/"))][0]')"
+          model="ollama/mock-vendor-00/ci-chat-model-0000-instruct-preview"
+          jq -e --arg m "$model" '.provider["lava-gateway"].models[$m].variants.max.reasoningEffort == "max"' \
+            "$HOME/.config/opencode/opencode.json" >/dev/null
+          jq -e --arg m "$model" '.[0].insert[0].config.models[] | select(.id == $m) |
+            .reasoningEfforts == {low:"low", high:"high", max:"max"}' \
+            "$HOME/.local/share/lavasec/dsh/home/cordis.patch.yml" >/dev/null
           body="$(mktemp)"
-          jq -n --arg m "${model}" '{model: $m, messages: [{role: "user", content: "E2E-GATEWAY-OK"}]}' > "${body}"
+          jq -n --arg m "${model}" '{model: $m, reasoning_effort: "max",
+            messages: [{role: "user", content: "E2E-GATEWAY-OK"}]}' > "${body}"
           reply="$(req '/v1/chat/completions' -X POST \
             --data-binary "@${body}" http://127.0.0.1:4000/v1/chat/completions)"
           rm -f "${cfg}" "${body}"
+          grep -q 'received explicit max effort' "${CI_DIR}/mock.log"
           grep -q "E2E-GATEWAY-OK" <<< "${reply}" \
             || { echo "sentinel did not round-trip: ${reply}" >&2; exit 1; }
           spooled=""

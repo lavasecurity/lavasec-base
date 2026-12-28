@@ -27,8 +27,23 @@ def price(per_token; per_million):
 def limit_value(values):
   first(values | tonumber? | select(. > 0 and . <= 2147483647 and . == floor) | floor) // "";
 
+# Keep the provider's actual choices. Accepted aliases and a reasoning
+# capability alone do not identify distinct levels. Emit in stable order.
+def effort_levels:
+  if .capabilities.reasoning.supported == false or .metadata.capabilities.reasoning == false then []
+  else
+    (.effort.supported_levels // .capabilities.reasoning.effort //
+     .reasoning.supported_efforts? // .metadata.reasoning.supported_efforts? //
+     .reasoning_parameters.efforts // []) as $levels
+    | if ($levels | type) == "array" then
+        ["none","minimal","low","medium","high","xhigh","max"]
+        | map(select(. as $level | $levels | index($level) != null))
+      else [] end
+  end;
+
 def row:
   (.supported_parameters // .supported_features) as $features
+  | effort_levels as $levels
   | [
       .id,
       price(.pricing.prompt; .metadata.pricing.input_per_million, .cost.text.input.price),
@@ -43,12 +58,13 @@ def row:
       (.metadata.capabilities.vision == true or
        any(.input[]?; . == "image" or startswith("image/"))),
       (.metadata.capabilities.reasoning == true or .capabilities.reasoning.supported == true or
-       (.effort.supported_levels | length > 0) or
+       ($levels | length > 0) or
        any($features[]?; . == "reasoning" or . == "reasoning_effort")),
       (if (.capabilities.tools.supported | type) == "boolean" then .capabilities.tools.supported
        elif (.metadata.capabilities.tools | type) == "boolean" then .metadata.capabilities.tools
        elif ($features | type) == "array" then ($features | index("tools") != null)
-       else "" end)
+       else "" end),
+      (if ($levels | length) > 0 then ($levels | tojson) else "" end)
     ] | join("\u001f");
 
 .data | select(type == "array")

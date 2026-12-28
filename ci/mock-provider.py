@@ -90,8 +90,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/v1/models":
             if not self._authed():
                 return
-            # Same minimal shape Ollama Cloud / OpenCode Zen return: id,
-            # object, created, owned_by -- and no pricing whatsoever.
+            # One route declares effort levels so the real gateway and
+            # both client projections can be checked together.
             self._send(
                 200,
                 {
@@ -102,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
                             "object": "model",
                             "created": 1735689600,
                             "owned_by": "lavasec-ci",
+                            **({"effort": {"supported_levels": ["low", "high", "max"]}}
+                               if m == MODELS[0] else {}),
                         }
                         for m in MODELS
                     ],
@@ -126,6 +128,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         model = body.get("model") or "mock-model"
+        if body.get("reasoning_effort") == "max" and model == MODELS[0]:
+            self.log_message("received explicit max effort")
         reply = self._last_user_message(body)
         created = 1735689600
         usage = {
