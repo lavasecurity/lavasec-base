@@ -73,6 +73,7 @@ new shell defaults to the gateway and the verified model — your own
 | `scripts/55-opencode.sh` | OpenCode harness wired to the gateway (T3 Code's agent backend) |
 | `scripts/60-t3code.sh` | T3 Code (`t3 serve`) web/mobile UI on the tailnet |
 | `scripts/65-opencode-web.sh` | OpenCode's own web UI on the tailnet (second surface) |
+| `scripts/67-dsh-web.sh` | DeepSeek Harness web UI on the tailnet and headless CLI via LiteLLM |
 | `scripts/70-verify-tracing.sh` | reconciles what Langfuse recorded against `/model/info` (skips when tracing is off) |
 | `ci/mock-provider.py` | mock OpenAI-compatible provider so CI runs the real chain with no real keys |
 | `config/litellm.yaml` | gateway model routes (keys via env, never inline) |
@@ -80,6 +81,48 @@ new shell defaults to the gateway and the verified model — your own
 | `config/repos.txt` | repos to sync |
 | `systemd/litellm.service` | unit template |
 | `env/example.env` | secret template — real values live only on the VM |
+
+## DeepSeek Harness (DSH)
+
+Run `bash scripts/67-dsh-web.sh` as the VM user to add
+[DSH](https://github.com/deepseek-ai/deepseek-harness) to an existing box
+after the gateway, pi and Tailscale steps. The regular bootstrap also runs
+it. DSH uses a private Node.js runtime under `~/.local/share/lavasec/dsh`
+and installs its launcher at `~/.local/bin/dsh`. The script pins both
+versions and verifies the Node archive. It leaves the system Node alone.
+
+1. Connect to Tailscale. On the VM, run
+   `grep '^dsh web:' /run/lavasec-dsh/web.log` and open the printed URL.
+   This is a private login link. Keep it out of tickets, CI logs and chat.
+2. Select **Choose workspace** and pick a repo under `~/src`. The model
+   picker lists **Lava gateway** routes from LiteLLM. Pick a different
+   model there to change the default for new sessions.
+3. After a service restart, retrieve the current link with the same command.
+   Check service health with `systemctl is-active dsh-web`.
+
+The service binds the VM's Tailscale IPv4 on port 3080. It also trusts
+the VM's full MagicDNS name. It uses HTTP inside Tailscale's encrypted
+connection. For SSH forwarding only, set `DSH_LOOPBACK_ONLY=1` on each
+bootstrap and forward local port 3080 to `127.0.0.1:3080` on the VM.
+No public listener or Tailscale Serve configuration is needed.
+
+DSH is preview software with the VM user's file and command access.
+Only give access to people you trust with that account. The launcher reads
+the existing gateway key at startup. DSH product telemetry and extra
+DeepSeek session-log uploads are disabled. Requests and auxiliary tasks
+still send their inputs to the chosen gateway models.
+
+Run `bash scripts/67-dsh-web.sh` as the regular service user after changing
+the catalog. After rotating `LITELLM_MASTER_KEY`, rerun the full bootstrap
+or run `bash scripts/30-gateway.sh`, `bash scripts/40-pi.sh`, then
+`bash scripts/67-dsh-web.sh` in order. The middle step refreshes the local
+gateway key that DSH reads at startup.
+
+Bootstrap manages the home patch under `~/.local/share/lavasec/dsh/home`
+and only seeds new web and headless profiles. The initial model prefers
+DeepSeek Flash when available. Existing profile choices survive a rerun.
+To stop DSH, run `sudo systemctl disable --now dsh-web`. The next full
+bootstrap enables it again.
 
 ## Versions
 
@@ -111,7 +154,8 @@ static analysis cannot see runtime behaviour, and shellcheck does not flag the
 `printf | grep -q` + `pipefail` false negative that once reached `main` green.
 A mock provider (`ci/mock-provider.py`) plugs into the `OLLAMA_BASE` override,
 so no real credentials are involved and fork PRs work unchanged. It also
-asserts at runtime what the static guards can only infer from source: the
+starts DSH on loopback and checks browser authentication, a repeat install
+and a headless request through the gateway. It verifies that the
 gateway is loopback-only, the catalog round-trips a sentinel, and no credential
 ever appeared in a process command line.
 
@@ -139,6 +183,8 @@ bash scripts/30-gateway.sh
 restarts the service, and re-verifies it — required when *adding* a
 provider's first key, and harmless for a plain rotation. Clients never
 notice — they only hold the local gateway key.
+
+Refresh DSH with `bash scripts/67-dsh-web.sh` after updating the gateway.
 
 For a *structural* provider change (e.g. a prefix renamed or split into new
 routes), also re-run `scripts/40-pi.sh` and `scripts/55-opencode.sh` — they
