@@ -12,6 +12,13 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE=/etc/lavasec/lavasec.env
+# A custom base is reused in a systemd Environment= directive and an
+# authenticated catalog request. Accept a plain HTTP(S) base URL only.
+OLLAMA_BASE="${OLLAMA_BASE:-https://ollama.com/v1}"
+if [[ ! "$OLLAMA_BASE" =~ ^https?://([A-Za-z0-9_.-]+|\[[a-fA-F0-9:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9_.~/-]*)?$ ]]; then
+  echo '30-gateway: OLLAMA_BASE must be an HTTP(S) base URL without credentials, query or fragment' >&2
+  exit 1
+fi
 # shellcheck source=scripts/catalog-cache.sh
 source "${REPO_DIR}/scripts/catalog-cache.sh"
 
@@ -141,7 +148,7 @@ neuralwatt|https://api.neuralwatt.com/v1|NEURALWATT_API_KEY|custom
 synthetic|https://api.synthetic.new/v1|SYNTHETIC_API_KEY|custom
 openrouter|https://openrouter.ai/api/v1|OPENROUTER_API_KEY|native
 deepseek|https://api.deepseek.com/v1|DEEPSEEK_API_KEY|native|deepseek-flash
-ollama|${OLLAMA_BASE:-https://ollama.com/v1}|OLLAMA_API_KEY|custom"
+ollama|${OLLAMA_BASE%/}|OLLAMA_API_KEY|custom"
 
 # Last line of defence before a price reaches the config. jq already
 # normalises the shapes we know about; this refuses anything that still
@@ -387,6 +394,7 @@ WorkingDirectory=${REPO_DIR}
 Environment=LITELLM_VERSION=${LITELLM_VERSION}
 Environment=GATEWAY_REFRESH_ONLY=1
 Environment=LAVA_CLIENT_USER=$(id -un)
+Environment=OLLAMA_BASE=${OLLAMA_BASE}
 ExecStart=/usr/bin/bash ${REPO_DIR}/scripts/30-gateway.sh
 EOF
   sudo install -m 644 "${refresh_unit}" /etc/systemd/system/litellm-catalog-refresh.service
