@@ -2,6 +2,10 @@
 set -euo pipefail
 # DeepSeek Harness on this machine's tailnet IPv4. Loopback mode also
 # works on a standalone box with SSH forwarding, and on CI.
+if (( EUID == 0 )); then
+  echo "67-dsh-web: run as the regular service user without sudo" >&2
+  exit 1
+fi
 umask 077
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 key="$HOME/.config/lavasec/gateway-key"
@@ -124,36 +128,47 @@ PrivateTmp=true
 WantedBy=multi-user.target
 EOF
 unit=/etc/systemd/system/dsh-web.service
+recover_active=0
 if ! sudo cmp -s "$tmp/unit" "$unit"; then
   sudo install -m 644 "$tmp/unit" "$unit"
   sudo systemctl daemon-reload
   sudo systemctl restart dsh-web
 elif ! systemctl is-active --quiet dsh-web; then
   sudo systemctl start dsh-web
+else
+  recover_active=1
 fi
 
 # The startup link contains a bearer secret. Keep it in the private
 # runtime directory, never in bootstrap output or the system journal.
 url="http://$ip:$port"
-for _ in {1..90}; do
+for attempt in {1..90}; do
   listeners="$(ss -H -ltn "sport = :$port" | awk '{print $4}')"
   if [[ -n "$listeners" && "$listeners" != "$ip:$port" ]]; then
     sudo systemctl disable --now dsh-web
     fail "unexpected listener on $port, stopped dsh-web"
   fi
-  if [[ -n "$listeners" ]] && grep -qsF "dsh web: $url/?token=" "$log"; then
+  if [[ -n "$listeners" ]]; then
     code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 3 "$url/api/remote.mux" || true)"
-    if [[ "$code" == 401 ]] && systemctl is-active --quiet dsh-web; then
+    if [[ "$code" != 000 && "$code" != 401 ]]; then
+      sudo systemctl disable --now dsh-web
+      fail "expected HTTP 401 from the protected API, received $code, stopped dsh-web"
+    fi
+    if [[ "$code" == 401 ]] && systemctl is-active --quiet dsh-web &&
+        grep -qsF "dsh web: $url/?token=" "$log"; then
       if ! systemctl is-enabled --quiet dsh-web; then
         sudo systemctl enable dsh-web >/dev/null
       fi
       echo "67-dsh-web: DSH $version ready at $url (login required)"
       echo "67-dsh-web: retrieve the private login link on the VM with grep '^dsh web:' $log"
       exit 0
-    elif [[ "$code" != 000 ]]; then
-      sudo systemctl disable --now dsh-web
-      fail "expected HTTP 401 from the protected API, stopped dsh-web"
     fi
+  fi
+  # An unchanged active unit may be wedged or have lost its login link.
+  # Allow three probes, then restart it once within the existing wait budget.
+  if (( recover_active && attempt == 3 )); then
+    echo "67-dsh-web: active service is not ready, restarting once" >&2
+    sudo systemctl restart dsh-web
   fi
   sleep 1
 done
