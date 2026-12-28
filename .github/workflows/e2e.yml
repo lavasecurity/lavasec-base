@@ -42,7 +42,7 @@ jobs:
       # Load-bearing, not padding: the pipefail/SIGPIPE regression class only
       # reproduces above the 64 KiB pipe buffer. The assertion step below
       # fails if this stops being enough, so the guard can't rot quietly.
-      MOCK_MODEL_COUNT: "800"
+      MOCK_MODEL_COUNT: "1100"
       CI_DIR: /tmp/lavasec-ci
       # NOTE: deliberately no LITELLM_VERSION here. 30-gateway.sh carries the
       # pin now, so this job exercises the same install path a real box runs.
@@ -317,8 +317,11 @@ jobs:
           # the 64 KiB pipe buffer `printf | grep -q` returns 0 and the bug is
           # invisible. If this drops under the threshold the job is no longer
           # covering that class, so fail instead of passing a hollow build.
-          size="$(LITELLM_MASTER_KEY="$(cat "${HOME}/.config/lavasec/gateway-key")" \
-            pi --list-models 2>&1 | wc -c)"
+          # Write CLI output to a regular file so a buffered stdout pipe
+          # cannot truncate the measurement when the Node process exits.
+          LITELLM_MASTER_KEY="$(cat "${HOME}/.config/lavasec/gateway-key")" \
+            pi --list-models > "${CI_DIR}/models.txt" 2>&1
+          size="$(wc -c < "${CI_DIR}/models.txt")"
           echo "pi --list-models: ${size} bytes"
           if [ "${size}" -le 65536 ]; then
             echo "only ${size} bytes -- below the 64 KiB pipe buffer, so the" >&2
