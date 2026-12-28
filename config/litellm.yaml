@@ -12,30 +12,77 @@
 #     lags badly — OpenCode Zen listed 1 of 60 models, kimi-k3 not at all).
 #     Add a provider to PROVIDER_CATALOGS there, not by hand here.
 # Keys come from /etc/lavasec/lavasec.env — never inline.
+credential_list:
+  # >>> requires DEEPSEEK_API_KEY
+  - credential_name: deepseek
+    credential_info: {custom_llm_provider: deepseek}
+    credential_values: {api_key: os.environ/DEEPSEEK_API_KEY}
+  # <<< requires DEEPSEEK_API_KEY
+  # >>> requires OPENROUTER_API_KEY
+  - credential_name: openrouter
+    credential_info: {custom_llm_provider: openrouter}
+    credential_values: {api_key: os.environ/OPENROUTER_API_KEY}
+  # <<< requires OPENROUTER_API_KEY
+  # >>> requires ANTHROPIC_API_KEY
+  - credential_name: anthropic
+    credential_info: {custom_llm_provider: anthropic}
+    credential_values: {api_key: os.environ/ANTHROPIC_API_KEY}
+  # <<< requires ANTHROPIC_API_KEY
+  # >>> requires OPENAI_API_KEY
+  - credential_name: openai
+    credential_info: {custom_llm_provider: openai}
+    credential_values: {api_key: os.environ/OPENAI_API_KEY}
+  # <<< requires OPENAI_API_KEY
+  # >>> requires OPENCODE_API_KEY
+  - credential_name: opencode-go
+    credential_info: {custom_llm_provider: openai}
+    credential_values: {api_key: os.environ/OPENCODE_API_KEY}
+  # <<< requires OPENCODE_API_KEY
+  # >>> requires OPENCODE_API_KEY
+  - credential_name: opencode-zen
+    credential_info: {custom_llm_provider: openai}
+    credential_values: {api_key: os.environ/OPENCODE_API_KEY}
+  # <<< requires OPENCODE_API_KEY
+  # >>> requires NEURALWATT_API_KEY
+  - credential_name: neuralwatt
+    credential_info: {custom_llm_provider: openai}
+    credential_values: {api_key: os.environ/NEURALWATT_API_KEY}
+  # <<< requires NEURALWATT_API_KEY
+  # >>> requires SYNTHETIC_API_KEY
+  - credential_name: synthetic
+    credential_info: {custom_llm_provider: openai}
+    credential_values: {api_key: os.environ/SYNTHETIC_API_KEY}
+  # <<< requires SYNTHETIC_API_KEY
+  # >>> requires OLLAMA_API_KEY
+  - credential_name: ollama
+    credential_info: {custom_llm_provider: openai}
+    credential_values: {api_key: os.environ/OLLAMA_API_KEY}
+  # <<< requires OLLAMA_API_KEY
+
 model_list:
   # >>> requires DEEPSEEK_API_KEY
   - model_name: "deepseek/*"
     litellm_params:
       model: "deepseek/*"
-      api_key: os.environ/DEEPSEEK_API_KEY
+      litellm_credential_name: deepseek
   # <<< requires DEEPSEEK_API_KEY
   # >>> requires OPENROUTER_API_KEY
   - model_name: "openrouter/*"
     litellm_params:
       model: "openrouter/*"
-      api_key: os.environ/OPENROUTER_API_KEY
+      litellm_credential_name: openrouter
   # <<< requires OPENROUTER_API_KEY
   # >>> requires ANTHROPIC_API_KEY
   - model_name: "anthropic/*"
     litellm_params:
       model: "anthropic/*"
-      api_key: os.environ/ANTHROPIC_API_KEY
+      litellm_credential_name: anthropic
   # <<< requires ANTHROPIC_API_KEY
   # >>> requires OPENAI_API_KEY
   - model_name: "openai/*"
     litellm_params:
       model: "openai/*"
-      api_key: os.environ/OPENAI_API_KEY
+      litellm_credential_name: openai
   # <<< requires OPENAI_API_KEY
   # opencode-zen (PAYG, zen/v1) + opencode-go (Go plan, zen/go/v1), neuralwatt
   # and ollama are custom OpenAI-compatible endpoints — their entries are
@@ -43,6 +90,53 @@ model_list:
   # mislist the generic openai catalog).
 
 general_settings:
+  store_prompts_in_spend_logs: false
+  # >>> requires OPENCODE_API_KEY
+  # Exact paths only. Clients opt in to forwarding a real session using
+  # x-pass-x-opencode-session. Do not forward arbitrary client headers.
+  pass_through_endpoints:
+    - path: /opencode-go/v1/models
+      target: https://opencode.ai/inference/go/v1/models
+      methods: [GET]
+      auth: true
+      forward_headers: false
+      include_subpath: false
+      headers:
+        Authorization: Bearer os.environ/OPENCODE_API_KEY
+        User-Agent: lavasec-base/1.0
+        Content-Type: application/json
+    - path: /opencode-go/v1/chat/completions
+      target: https://opencode.ai/inference/go/openai/v1/chat/completions
+      methods: [POST]
+      auth: true
+      forward_headers: false
+      include_subpath: false
+      headers:
+        Authorization: Bearer os.environ/OPENCODE_API_KEY
+        User-Agent: lavasec-base/1.0
+        Content-Type: application/json
+    - path: /opencode-go/v1/responses
+      target: https://opencode.ai/inference/go/openai/v1/responses
+      methods: [POST]
+      auth: true
+      forward_headers: false
+      include_subpath: false
+      headers:
+        Authorization: Bearer os.environ/OPENCODE_API_KEY
+        User-Agent: lavasec-base/1.0
+        Content-Type: application/json
+    - path: /opencode-go/v1/messages
+      target: https://opencode.ai/inference/go/anthropic/v1/messages
+      methods: [POST]
+      auth: true
+      forward_headers: false
+      include_subpath: false
+      headers:
+        Authorization: Bearer os.environ/OPENCODE_API_KEY
+        User-Agent: lavasec-base/1.0
+        Content-Type: application/json
+        anthropic-version: "2023-06-01"
+  # <<< requires OPENCODE_API_KEY
   master_key: os.environ/LITELLM_MASTER_KEY
 
 litellm_settings:
@@ -104,6 +198,12 @@ litellm_settings:
   # <<< requires LANGFUSE_ENABLED
   # Local evaluation ingress. `callbacks` is additive, so Langfuse tracing
   # above remains the source trace while this sink starts the Dagu scorers.
+  # >>> requires LAVA_CALLBACKS
+  callbacks:
+  # <<< requires LAVA_CALLBACKS
+  # >>> requires OPENCODE_API_KEY
+    - lava_session.handler
+  # <<< requires OPENCODE_API_KEY
   # >>> requires GENERIC_LOGGER_ENDPOINT
-  callbacks: ["generic_api"]
+    - generic_api
   # <<< requires GENERIC_LOGGER_ENDPOINT

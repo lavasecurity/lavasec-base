@@ -112,8 +112,8 @@ the existing gateway key at startup. DSH product telemetry and extra
 DeepSeek session-log uploads are disabled. Requests and auxiliary tasks
 still send their inputs to the chosen gateway models.
 
-Run `bash scripts/67-dsh-web.sh` as the regular service user after changing
-the catalog. After rotating `LITELLM_MASTER_KEY`, rerun the full bootstrap
+The gateway automatically syncs the installed DSH catalog.
+After rotating `LITELLM_MASTER_KEY`, rerun the full bootstrap
 or run `bash scripts/30-gateway.sh`, `bash scripts/40-pi.sh`, then
 `bash scripts/67-dsh-web.sh` in order. The middle step refreshes the local
 gateway key that DSH reads at startup.
@@ -184,13 +184,56 @@ restarts the service, and re-verifies it — required when *adding* a
 provider's first key, and harmless for a plain rotation. Clients never
 notice — they only hold the local gateway key.
 
-Refresh DSH with `bash scripts/67-dsh-web.sh` after updating the gateway.
+## Catalog refresh and client configuration
 
-For a *structural* provider change (e.g. a prefix renamed or split into new
-routes), also re-run `scripts/40-pi.sh` and `scripts/55-opencode.sh` — they
-rewrite the model ids pi and opencode persist locally (`~/.bashrc`,
-`~/.config/opencode/opencode.json`). `30-gateway.sh` prints a reminder when it
-detects this.
+The gateway keeps `http://127.0.0.1:4000/v1` as the shared OpenAI-compatible
+endpoint. Model entries refer to named credentials that resolve environment
+variables at startup. Go and Zen share `OPENCODE_API_KEY` with separate route
+and credential names. Secret values stay out of generated files.
+
+The timer runs from a root-owned snapshot in `/opt/lavasec/catalog-refresh`.
+After updating the checkout, run `bash scripts/30-gateway.sh --install-refresh`
+as the service owner to update that snapshot. Supply the same `OLLAMA_BASE`
+override if using a custom endpoint. A full gateway setup also updates it.
+
+The systemd timer refreshes provider catalogs every six hours with up to
+15 minutes of jitter. A failed discovery retains that provider's previous
+routes when available. A failed gateway health check restores the last
+working configuration. Set `LITELLM_REFRESH_TIMER=off` during setup to opt out.
+
+After a successful refresh, the service runs the client sync as the user who
+installed the gateway. It updates the Lava provider in OpenCode and any
+existing DeepSeek Harness (DSH) home overlay. T3 Code and Dagu use OpenCode.
+Only changed client services that are already running restart. Reopening
+DSH may require its new login link after a restart. User profiles and
+selected models are preserved. An unchanged refresh repairs stale client lists.
+
+```bash
+sudo systemctl start litellm-catalog-refresh.service
+systemctl list-timers litellm-catalog-refresh.timer
+journalctl -u litellm-catalog-refresh.service -n 25
+```
+
+### OpenCode Go native API
+
+The optional Go endpoints below accept a LiteLLM key on loopback. Virtual
+keys need the specific passthrough routes in their allowed routes. Use bare
+upstream model IDs on these endpoints. Supply the conversation's stable
+ID as `x-pass-x-opencode-session` for inference. The gateway sets the upstream
+credential. Native usage and cost reporting depend on the protocol.
+
+| Method | Path |
+| --- | --- |
+| GET | `/opencode-go/v1/models` |
+| POST | `/opencode-go/v1/chat/completions` |
+| POST | `/opencode-go/v1/responses` |
+| POST | `/opencode-go/v1/messages` |
+
+Normal gateway calls keep the provider prefix, for example
+`opencode-go/deepseek-v4.1-flash`. OpenCode supplies the conversation ID in
+`x-session-id`. Other clients can send `x-opencode-session` or
+`x-litellm-session-id` to the shared chat endpoint. The gateway forwards
+the session only for Go and Zen. Avoid sharing a fixed ID across conversations.
 
 ## Tracing (optional)
 
@@ -220,12 +263,17 @@ silently when tracing is off.
 
 ## Adding a model
 
-Keyed native providers use wildcards (`openrouter/*`), so their catalogs
-list dynamically and *any* provider slug routes through — even unlisted
-ones. Explicit `config/litellm.yaml` entries are only needed for custom
-OpenAI-compatible endpoints and models too new for litellm's DB (see the
-comments there), then re-run `bash scripts/30-gateway.sh`. The gateway,
-`/model/info`, and pi's model list all update together.
+The gateway discovers model IDs and metadata from configured providers.
+The coding clients use explicit chat routes selected by `config/catalog.jq`.
+For Go and Zen the default list requires advertised Chat Completions support.
+The Go native endpoints cover additional protocols. Token rates are base
+rates and can differ from a provider's final bill.
+
+DeepSeek and OpenRouter retain wildcard routing for ad hoc IDs. LiteLLM's
+own model list may also include wildcard expansions. The coding clients
+filter these against discovery so batch and non-chat models stay out of
+their pickers. OpenAI and Anthropic have only wildcard routes and use
+LiteLLM's built-in listings.
 
 ---
 

@@ -39,6 +39,7 @@ jobs:
     timeout-minutes: 30
     env:
       MOCK_PORT: "8899"
+      LITELLM_REFRESH_TIMER: "off"
       # Load-bearing, not padding: the pipefail/SIGPIPE regression class only
       # reproduces above the 64 KiB pipe buffer. The assertion step below
       # fails if this stops being enough, so the guard can't rot quietly.
@@ -207,6 +208,25 @@ jobs:
           bash scripts/67-dsh-web.sh
           test "$(systemctl show dsh-web -p MainPID --value)" != "$pid"
           python3 ci/test-dsh-web.py
+
+          # Reject a directory without moving a temporary file inside it.
+          overlay="$HOME/.local/share/lavasec/dsh/home/cordis.patch.yml"
+          mv "$overlay" "$CI_DIR/expected-overlay"
+          mkdir "$overlay"
+          if bad_overlay="$(bash scripts/67-dsh-web.sh 2>&1)"; then
+            echo "DSH accepted an overlay directory" >&2
+            exit 1
+          fi
+          grep -q 'expected a regular overlay file' <<< "$bad_overlay"
+          rmdir "$overlay"
+          # Rebuild through a symlink and preserve the target's read-only mode.
+          printf '[]\n' > "$CI_DIR/linked-overlay"
+          chmod 400 "$CI_DIR/linked-overlay"
+          ln -s "$CI_DIR/linked-overlay" "$overlay"
+          bash scripts/67-dsh-web.sh
+          test -L "$overlay"
+          test "$(stat -Lc %a "$overlay")" = 400
+          cmp "$CI_DIR/expected-overlay" "$overlay"
           before="$(grep -c 'POST /v1/chat/completions' "${CI_DIR}/mock.log")"
           mkdir -p "${CI_DIR}/dsh-test"
           (cd "${CI_DIR}/dsh-test" && timeout 120 "$HOME/.local/bin/dsh" --profile headless 'DSH-GATEWAY-OK' >/dev/null)
@@ -265,6 +285,9 @@ jobs:
             rm -f "${out}"
           }
 
+          req '/model/info' http://127.0.0.1:4000/model/info | jq -e --argjson n "${MOCK_MODEL_COUNT}" '
+            (.data | length) == $n and all(.data[];
+              .litellm_params.litellm_credential_name == "ollama" and .model_info.lava_discovered == true)' >/dev/null
           models="$(req '/v1/models' http://127.0.0.1:4000/v1/models)"
 
           # Exact count: catches routes silently dropped or duplicated by the
@@ -329,6 +352,31 @@ jobs:
             echo "Raise MOCK_MODEL_COUNT until this exceeds 65536." >&2
             exit 1
           fi
+
+      - name: verify client sync and scheduled refresh against the same mock
+        run: |
+          set -euo pipefail
+          unit=litellm-catalog-refresh.service
+          runtime=/opt/lavasec/catalog-refresh
+          test "$(systemctl show -p WorkingDirectory --value "$unit")" = "$runtime"
+          systemctl cat "$unit" | grep -Fx "ExecStart=/usr/bin/bash $runtime/scripts/30-gateway.sh"
+          test -z "$(find "$runtime" \( ! -user root -o -perm /022 -o -type l \) -print)"
+          test ! -w "$runtime/scripts/30-gateway.sh"
+          systemctl cat "$unit" | grep -Fx "Environment=OLLAMA_BASE=http://127.0.0.1:${MOCK_PORT}/v1"
+          before="$(systemctl show -p MainPID --value litellm)"
+          dsh_pid="$(systemctl show -p MainPID --value dsh-web)"
+          dsh="$HOME/.local/share/lavasec/dsh/home/cordis.patch.yml"
+          cfg="${HOME}/.config/opencode/opencode.json"
+          jq 'del(.provider["lava-gateway"].models[.provider["lava-gateway"].models | keys[0]])' "$cfg" > "$cfg.tmp"
+          mv "$cfg.tmp" "$cfg"
+          sudo systemctl start "$unit"
+          test "$before" = "$(systemctl show -p MainPID --value litellm)"
+          jq -e --argjson n "${MOCK_MODEL_COUNT}" '
+            (.provider["lava-gateway"].models | length) == $n' "$cfg" >/dev/null
+          test "$(wc -c < "$cfg")" -gt 65536
+          diff <(jq -r '.provider["lava-gateway"].models | keys[]' "$cfg") \
+               <(jq -r '.[0].insert[0].config.models[].id' "$dsh")
+          test "$dsh_pid" = "$(systemctl show -p MainPID --value dsh-web)"
 
       - name: assert the mock was actually exercised
         run: |

@@ -22,6 +22,8 @@ TEMPLATE = ROOT / "config" / "litellm.yaml"
 
 def _render_template(env):
     """Apply the template's requires markers with a controlled environment."""
+    if env.get("OPENCODE_API_KEY") or env.get("GENERIC_LOGGER_ENDPOINT"):
+        env = {**env, "LAVA_CALLBACKS": "1"}
     rendered = []
     skip = False
     for line in TEMPLATE.read_text().splitlines():
@@ -178,6 +180,26 @@ class EvalIngressTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(2)
+
+    def test_opencode_routes_and_credentials(self):
+        env = {"OPENCODE_API_KEY": "enabled"}
+        cfg = _render_template(env)
+        self.assertEqual(cfg["litellm_settings"]["callbacks"], ["lava_session.handler"])
+        self.assertEqual({x["credential_name"] for x in cfg["credential_list"]},
+                         {"opencode-go", "opencode-zen"})
+        routes = cfg["general_settings"]["pass_through_endpoints"]
+        self.assertEqual(len(routes), 4)
+        for route in routes:
+            self.assertTrue(route["auth"])
+            self.assertFalse(route["include_subpath"] or route["forward_headers"])
+            self.assertEqual(route["methods"], ["GET" if route["path"].endswith("/models") else "POST"])
+            self.assertTrue(route["target"].startswith("https://opencode.ai/inference/go/"))
+            self.assertEqual(route["headers"]["Authorization"], "Bearer os.environ/OPENCODE_API_KEY")
+        other = _render_template({"DEEPSEEK_API_KEY": "enabled", "OPENROUTER_API_KEY": "enabled"})
+        self.assertNotIn("pass_through_endpoints", other["general_settings"])
+        self.assertEqual({m["model_name"] for m in other["model_list"]}, {"deepseek/*", "openrouter/*"})
+        both = _render_template({**env, "GENERIC_LOGGER_ENDPOINT": "http://127.0.0.1:4010/"})
+        self.assertEqual(both["litellm_settings"]["callbacks"], ["lava_session.handler", "generic_api"])
 
     def test_generic_callback_is_rendered_only_with_endpoint(self):
         without_endpoint = _render_template({"LANGFUSE_ENABLED": "1"})

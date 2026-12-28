@@ -5,16 +5,37 @@ set -euo pipefail
 # Requires /etc/lavasec/lavasec.env (root:root 600) — see env/example.env.
 # Optional: LITELLM_VERSION=x.y.z to pin a different litellm release, or
 # LITELLM_VERSION= (empty) to take whatever is latest.
+# Optional: GATEWAY_REFRESH_ONLY=1 is the scheduled (6h timer) path — no
+# package installs, no unit rewrite, and the gateway restarts ONLY when
+# the rendered catalog differs from the live one, with a snapshot and
+# automatic rollback if the new catalog fails its health check.
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE=/etc/lavasec/lavasec.env
+# A custom base is reused in a systemd Environment= directive and an
+# authenticated catalog request. Accept a plain HTTP(S) base URL only.
+OLLAMA_BASE="${OLLAMA_BASE:-https://ollama.com/v1}"
+if [[ ! "$OLLAMA_BASE" =~ ^https?://([A-Za-z0-9_.-]+|\[[a-fA-F0-9:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9_.~/-]*)?$ ]]; then
+  echo '30-gateway: OLLAMA_BASE must be an HTTP(S) base URL without credentials, query or fragment' >&2
+  exit 1
+fi
 
 # Pinned by default, because this script is also the key add/rotate workflow:
 # every re-run pip-installs, so an unpinned floor silently upgrades a box that
 # was working. litellm 1.95.0's management_v1 imports fastapi's
 # get_flat_dependant, removed in fastapi 0.140.7 — the service then crash-loops
 # at startup with an ImportError. Bump this only after a green e2e run.
-LITELLM_VERSION="${LITELLM_VERSION-1.94.0}"
+LITELLM_VERSION="${LITELLM_VERSION-1.94.3}"
+
+# Refresh-only mode is the 6h timer's path. It must never install (so it
+# cannot crash-loop the live gateway on a bad pip run) and must never restart
+# unless the catalog truly changed (so it cannot interrupt in-flight requests
+# for nothing).
+REFRESH_ONLY="${GATEWAY_REFRESH_ONLY:-}"
+if [[ -z "$REFRESH_ONLY" && $EUID == 0 ]]; then
+  echo '30-gateway: run the installer as the regular service owner without sudo' >&2
+  exit 1
+fi
 
 # --- preflight: env file present, locked down, master key real ---
 if [ ! -f "${ENV_FILE}" ]; then
@@ -31,15 +52,86 @@ if ! sudo grep -q '^LITELLM_MASTER_KEY=sk-' "${ENV_FILE}" || sudo grep -q 'CHANG
   exit 1
 fi
 
+# refresh-only never installs, so a missing venv is a hard error rather than
+# a half-bootstrap that leaves the gateway without a working interpreter
+if [ -n "${REFRESH_ONLY}" ] && [ ! -x /opt/lavasec/venv/bin/litellm ]; then
+  echo "30-gateway: GATEWAY_REFRESH_ONLY set but /opt/lavasec/venv has no litellm — run a full (non-refresh) bootstrap" >&2
+  exit 1
+fi
+
+# Serialize manual installs and timer runs from discovery through rollback
+# and client sync. The directory inode survives replacement of the catalog.
+if [[ -z "$REFRESH_ONLY" ]]; then
+  sudo install -d -m 755 /opt/lavasec
+fi
+exec 9</opt/lavasec
+if ! flock -w 300 9; then
+  echo '30-gateway: could not acquire the gateway update lock' >&2
+  exit 1
+fi
+# shellcheck source=scripts/catalog-cache.sh
+source "${REPO_DIR}/scripts/catalog-cache.sh"
+
+install_refresh_unit() {
+  local target=/opt/lavasec/catalog-refresh file refresh_unit
+  # Install only the timer's runtime dependencies. Neither its code nor
+  # its working directory may refer back to the checkout after bootstrap.
+  sudo install -o root -g root -d -m 755 "$target" "$target/scripts" "$target/config" "$target/config/clients"
+  for file in scripts/{30-gateway,catalog-cache,sync-gateway-clients}.sh \
+              config/{litellm.yaml,lava_session.py,catalog.jq,clients/models.jq,clients/dsh.jq}; do
+    sudo install -o root -g root -m 644 "$REPO_DIR/$file" "$target/$file"
+  done
+  refresh_unit="$(mktemp)"
+  cat > "${refresh_unit}" <<EOF
+[Unit]
+Description=Refresh LiteLLM model catalog (lavasec-base)
+Wants=network-online.target
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+# Leave enough time for sequential provider retries, verification and rollback.
+TimeoutStartSec=30min
+WorkingDirectory=${target}
+Environment=GATEWAY_REFRESH_ONLY=1
+Environment=LAVA_CLIENT_USER=$(id -un)
+Environment=OLLAMA_BASE=${OLLAMA_BASE}
+ExecStart=/usr/bin/bash ${target}/scripts/30-gateway.sh
+EOF
+  sudo install -m 644 "${refresh_unit}" /etc/systemd/system/litellm-catalog-refresh.service
+  rm -f "${refresh_unit}"
+  sudo install -m 644 "${REPO_DIR}/systemd/litellm-catalog-refresh.timer" /etc/systemd/system/litellm-catalog-refresh.timer
+  sudo systemctl daemon-reload
+  if [ "${LITELLM_REFRESH_TIMER:-on}" = "off" ]; then
+    sudo systemctl disable --now litellm-catalog-refresh.timer >/dev/null 2>&1 || true
+    echo "30-gateway: catalog-refresh timer disabled (LITELLM_REFRESH_TIMER=off)"
+  else
+    sudo systemctl enable --now litellm-catalog-refresh.timer >/dev/null
+    echo "30-gateway: catalog-refresh timer enabled (every 6h)"
+  fi
+}
+
+# Update an existing timer's root-owned snapshot without reinstalling
+# packages, restarting the live gateway or replacing the model catalog.
+if [[ "${1:-}" == --install-refresh ]]; then
+  [[ -x /opt/lavasec/venv/bin/litellm && -f /opt/lavasec/litellm.yaml ]] ||
+    { echo 'Run the initial gateway setup first' >&2; exit 1; }
+  install_refresh_unit
+  exit 0
+fi
+
 # --- service user + venv ---
-if ! id -u lavasec >/dev/null 2>&1; then
-  sudo useradd --system --user-group --home-dir /var/lib/lavasec --shell /usr/sbin/nologin lavasec
+# Skipped in refresh-only mode: the venv is verified above, and the pip
+# install is the one step whose failure could take the live gateway down.
+if [ -z "${REFRESH_ONLY}" ]; then
+  if ! id -u lavasec >/dev/null 2>&1; then
+    sudo useradd --system --user-group --home-dir /var/lib/lavasec --shell /usr/sbin/nologin lavasec
+  fi
+  if [ ! -x /opt/lavasec/venv/bin/pip ]; then
+    sudo python3 -m venv /opt/lavasec/venv
+  fi
+  sudo /opt/lavasec/venv/bin/pip install -q --upgrade pip "litellm[proxy]${LITELLM_VERSION:+==${LITELLM_VERSION}}"
 fi
-sudo install -d -m 755 /opt/lavasec
-if [ ! -x /opt/lavasec/venv/bin/pip ]; then
-  sudo python3 -m venv /opt/lavasec/venv
-fi
-sudo /opt/lavasec/venv/bin/pip install -q --upgrade pip "litellm[proxy]${LITELLM_VERSION:+==${LITELLM_VERSION}}"
 
 # langfuse SDK only when tracing is configured — keeps the venv lean
 # otherwise (the callback in litellm.yaml renders under the same key)
@@ -49,7 +141,12 @@ sudo /opt/lavasec/venv/bin/pip install -q --upgrade pip "litellm[proxy]${LITELLM
 # shellcheck disable=SC2016  # intentionally unexpanded: evaluated inside
 # the sudo subshell after the env file is sourced
 LANGFUSE_TEST='[ -n "${LANGFUSE_PUBLIC_KEY:-}" ] && [ -n "${LANGFUSE_SECRET_KEY:-}" ] && [ -n "${LANGFUSE_HOST:-}" ]'
+tracing=""
 if sudo sh -c ". ${ENV_FILE} && ${LANGFUSE_TEST}"; then
+  if [[ -n "$REFRESH_ONLY" ]] && ! /opt/lavasec/venv/bin/python -I -c 'import langfuse.version' 2>/dev/null; then
+    echo "30-gateway: missing tracing SDK, keeping live config. Run full gateway setup after enabling tracing." >&2
+    exit 1
+  fi
   # Credentials are REGION-SCOPED: the wrong Langfuse host authenticates
   # nowhere, yet litellm logs "callbacks initialized" and returns 200 while
   # every trace export 401s in the background. Verify here so the failure
@@ -73,9 +170,12 @@ EOF
   # pin <3: litellm's integration reads langfuse.version.__version__,
   # which the v3+ SDK moved (AttributeError on EVERY traced request).
   # Override with LANGFUSE_PIN when litellm gains v3 support.
-  sudo /opt/lavasec/venv/bin/pip install -q "${LANGFUSE_PIN:-langfuse<3}"
+  if [[ -z "$REFRESH_ONLY" ]]; then
+    sudo /opt/lavasec/venv/bin/pip install -q "${LANGFUSE_PIN:-langfuse<3}"
+  fi
+  tracing=1
   echo "30-gateway: langfuse tracing enabled ($(/opt/lavasec/venv/bin/pip show langfuse 2>/dev/null | awk '/^Version:/{print $2}'), credentials verified)"
-elif sudo sh -c ". ${ENV_FILE} && [ -n \"\${LANGFUSE_PUBLIC_KEY:-}\${LANGFUSE_SECRET_KEY:-}\${LANGFUSE_HOST:-}\" ]"; then
+elif [[ -z "$REFRESH_ONLY" ]] && sudo sh -c ". ${ENV_FILE} && [ -n \"\${LANGFUSE_PUBLIC_KEY:-}\${LANGFUSE_SECRET_KEY:-}\${LANGFUSE_HOST:-}\" ]"; then
   echo "30-gateway: langfuse partially configured — tracing OFF (needs LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY and LANGFUSE_HOST)" >&2
 fi
 
@@ -83,8 +183,12 @@ fi
 # Render the catalog template: each "requires <KEY>" section is included
 # only when that key is set non-empty in the env file, so this box's live
 # catalog contains exactly its keyed providers.
-rendered="$(mktemp)"
-rendered_content="$(sudo sh -c "set -a && . ${ENV_FILE} && if ${LANGFUSE_TEST}; then LANGFUSE_ENABLED=1; fi && set +a && awk '
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+rendered="$work/config"
+rendered_content="$(sudo sh -c "set -a && . ${ENV_FILE} && LANGFUSE_ENABLED=${tracing} &&
+  if [ -n \"\${OPENCODE_API_KEY:-}\${GENERIC_LOGGER_ENDPOINT:-}\" ]; then LAVA_CALLBACKS=1; fi &&
+  set +a && awk '
   /^  # >>> requires / { skip = (ENVIRON[\$4] == \"\"); next }
   /^  # <<< requires / { skip = 0; next }
   !skip { print }
@@ -108,13 +212,13 @@ printf '%s\n' "${rendered_content}" > "${rendered}"
 #     because the native client flattens list content to a string and drops
 #     image parts (litellm's DeepSeek client: "DeepSeek does not support
 #     content in list format"). Those entries also get supports_vision.
-PROVIDER_CATALOGS="opencode-go|https://opencode.ai/zen/go/v1|OPENCODE_API_KEY|custom
-opencode-zen|https://opencode.ai/zen/v1|OPENCODE_API_KEY|custom
+PROVIDER_CATALOGS="opencode-go|https://opencode.ai/inference/go/openai/v1|OPENCODE_API_KEY|custom
+opencode-zen|https://opencode.ai/inference/openai/v1|OPENCODE_API_KEY|custom
 neuralwatt|https://api.neuralwatt.com/v1|NEURALWATT_API_KEY|custom
 synthetic|https://api.synthetic.new/v1|SYNTHETIC_API_KEY|custom
 openrouter|https://openrouter.ai/api/v1|OPENROUTER_API_KEY|native
 deepseek|https://api.deepseek.com/v1|DEEPSEEK_API_KEY|native|deepseek-flash
-ollama|${OLLAMA_BASE:-https://ollama.com/v1}|OLLAMA_API_KEY|custom"
+ollama|${OLLAMA_BASE%/}|OLLAMA_API_KEY|custom"
 
 # Last line of defence before a price reaches the config. jq already
 # normalises the shapes we know about; this refuses anything that still
@@ -131,10 +235,15 @@ emit_cost() {  # field value
   echo "      ${1}: ${2}"
 }
 
-catalog_fragment="$(mktemp)"
+catalog_fragment="$work/fragment"
 while IFS='|' read -r prefix base keyvar routing vision_ids; do
   [ -n "${prefix}" ] || continue
-  fetch_failed=""
+  # Discovery and inference have different URLs for OpenCode.
+  case "$prefix" in
+    opencode-go)  list_url=https://opencode.ai/inference/go/v1/models ;;
+    opencode-zen) list_url=https://opencode.ai/inference/v1/models ;;
+    *)            list_url="${base}/models" ;;
+  esac
   if [ -n "${keyvar}" ]; then
     # presence check AND request both run inside the privileged shell:
     # interpolating the key into curl's -H here would expose the secret in
@@ -154,73 +263,31 @@ while IFS='|' read -r prefix base keyvar routing vision_ids; do
       cat > \"\$cfg\" <<EOF
 header = \"Authorization: Bearer \${${keyvar}}\"
 EOF
-      curl -fsS --max-time 25 -K \"\$cfg\" \"${base}/models\"; rc=\$?; rm -f \"\$cfg\"; exit \$rc" 2>/dev/null || true)"
-    [ -n "${raw}" ] || fetch_failed=1
+      curl -fsS --retry 1 --max-time 25 -K \"\$cfg\" \"${list_url}\"; rc=\$?; rm -f \"\$cfg\"; exit \$rc" 2>/dev/null || true)"
   else
     # keyless endpoint: skip silently when unreachable
-    raw="$(curl -fsS --max-time 10 "${base}/models" 2>/dev/null || true)"
+    raw="$(curl -fsS --max-time 10 "${list_url}" 2>/dev/null || true)"
   fi
-  # a CONFIGURED provider whose catalog fetch fails must not silently lose
-  # its routes: installing a config without them breaks working models
-  # until some later successful run
-  if [ -n "${fetch_failed}" ]; then
-    echo "30-gateway: catalog fetch FAILED for ${prefix} (configured) — refusing to install a config missing its routes" >&2
-    rm -f "${catalog_fragment}" "${rendered}"
+  # Only expose compatible chat routes. Keep capability flags, validated
+  # numeric limits and per-token costs. An empty projection is a failure.
+  if ! ids="$(printf '%s' "$raw" | jq -r --arg provider "$prefix" -f "$REPO_DIR/config/catalog.jq")" || [[ -z "$ids" ]]; then
+    # Never erase working routes on a network failure, invalid response or
+    # expired key. Only reuse a configured provider in scheduled refreshes.
+    if [[ -n "$REFRESH_ONLY" ]] &&
+        cached_routes "$prefix" /opt/lavasec/litellm.yaml >> "$catalog_fragment"; then
+      echo "30-gateway: WARNING: $prefix discovery failed, retaining its previous routes. Check provider credentials and service status." >&2
+      continue
+    fi
+    echo "30-gateway: catalog fetch FAILED for $prefix. No usable fallback, keeping live config." >&2
+    rm -f "$catalog_fragment" "$rendered"
     exit 1
   fi
-  # Keep whatever metadata the provider publishes (OpenRouter gives
-  # per-token pricing + context; plain OpenAI-style /models gives none) —
-  # dropping it would leave clients showing every model as free with an
-  # invented context window.
-  # Providers publish metadata in different shapes: OpenRouter uses
-  # per-token strings at the top level, Neuralwatt nests per-MILLION
-  # prices and capabilities under .metadata. Read both; anything missing
-  # is simply omitted (never invented).
-  ids="$(printf '%s' "${raw}" | jq -r '
-    # Price normalization: litellm wants a PLAIN decimal per-token number.
-    # OpenRouter ships numbers; synthetic.new ships "$"-prefixed strings
-    # ("$0.0000001"); Neuralwatt nests per-MILLION prices under .metadata.
-    # dtok coerces any of those sources to a bare decimal string, or "" when
-    # there is no usable price (so the value is simply omitted downstream).
-    # This is not cosmetic: litellm validates model_info LAZILY, so a
-    # non-numeric cost yields a config that loads and lists the model, then
-    # fails every request to it with a pydantic ModelGroupInfo float_parsing
-    # error.
-    def dtok(x): if x == null or x == "" then ""
-      else ((x|tostring|gsub("\\$";"")) | tonumber? | tostring) // "" end;
-    def permil(x): if x == null or x == "" then "" else (x / 1000000 | tostring) end;
-    def price14(a; b): if (a // null) then dtok(a) else permil(b) end;
-    def cache_permil(x): if (x // null) then permil(x) else "" end;
-    # first non-empty among candidates (jq "" is falsy for `//`, so filter)
-    def first1: map(select(. != ""))[0] // "";
-    .data[]? | [
-      .id,
-      (price14(.pricing.prompt; .metadata.pricing.input_per_million)),
-      (price14(.pricing.completion; .metadata.pricing.output_per_million)),
-      ((.context_length // .top_provider.context_length
-        // .metadata.limits.max_context_length // .max_model_len // "") | tostring),
-      ((.top_provider.max_completion_tokens
-        // .metadata.limits.max_output_tokens // "") | tostring),
-      (([dtok(.pricing.input_cache_read), dtok(.pricing.input_cache_reads),
-         dtok(.pricing.input_cache_read_tokens),
-         cache_permil(.metadata.pricing.cached_input_per_million)] | first1)),
-      # plural too: synthetic.new publishes input_cache_writes, and reading
-      # only the singular silently drops it (same shape split as the reads
-      # above, which already carries both)
-      (([dtok(.pricing.input_cache_write),
-         dtok(.pricing.input_cache_writes)] | first1)),
-      (((.architecture.input_modalities // [] | index("image")) != null
-        or (.metadata.capabilities.vision // false)) | tostring),
-      (((.supported_parameters // [] | index("reasoning")) != null
-        or (.metadata.capabilities.reasoning // false)) | tostring)
-    ] | join("\u001f")' 2>/dev/null || true)"
-  [ -n "${ids}" ] || continue
   count=0
   matched_vision_ids=","
   # \x1f (unit separator), NOT tab: tab is IFS *whitespace*, so bash
   # collapses runs of it and empty fields shift every later value into the
   # wrong variable (observed: cache price landing in max_output_tokens)
-  while IFS=$'\x1f' read -r id in_cost out_cost ctx max_out cache_r cache_w vision reasoning; do
+  while IFS=$'\x1f' read -r id in_cost out_cost ctx max_out cache_r cache_w vision reasoning tools; do
     [ -n "${id}" ] || continue
     case "${id}" in *'"'*|*'*'*) continue ;; esac   # skip ids we can't quote safely
     # A native provider whose client flattens list content (DeepSeek) drops
@@ -245,12 +312,15 @@ EOF
         echo "      api_base: \"${base}\""
       fi
       if [ -n "${keyvar}" ]; then
-        echo "      api_key: os.environ/${keyvar}"
+        # LiteLLM 1.94.3 takes the key from this credential, while model
+        # and api_base select the protocol even for DeepSeek vision.
+        echo "      litellm_credential_name: ${prefix}"
       else
         echo "      api_key: \"none\""
       fi
       echo "    model_info:"
       echo "      mode: chat"
+      echo "      lava_discovered: true"
       emit_cost input_cost_per_token "${in_cost}"
       emit_cost output_cost_per_token "${out_cost}"
       case "${ctx}" in ''|null|0) ;; *) echo "      max_input_tokens: ${ctx}" ;; esac
@@ -260,6 +330,7 @@ EOF
       emit_cost cache_creation_input_token_cost "${cache_w}"
       case "${model_vision}" in true) echo "      supports_vision: true" ;; esac
       case "${reasoning}" in true) echo "      supports_reasoning: true" ;; esac
+      case "${tools}" in true|false) echo "      supports_function_calling: ${tools}" ;; esac
     } >> "${catalog_fragment}"
     count=$((count + 1))
   done <<< "${ids}"
@@ -277,7 +348,7 @@ done <<< "${PROVIDER_CATALOGS}"
 
 # splice the generated entries into model_list (before general_settings)
 if [ -s "${catalog_fragment}" ]; then
-  spliced="$(mktemp)"
+  spliced="$work/spliced"
   awk -v frag="${catalog_fragment}" '
     /^general_settings:/ && !done {
       while ((getline line < frag) > 0) print line
@@ -294,57 +365,130 @@ if ! grep -q "model_name" "${rendered}"; then
   rm -f "${rendered}"
   exit 1
 fi
-sudo install -m 644 "${rendered}" /opt/lavasec/litellm.yaml
-rm -f "${rendered}"
-sudo install -m 644 "${REPO_DIR}/systemd/litellm.service" /etc/systemd/system/litellm.service
-sudo systemctl daemon-reload
-sudo systemctl enable litellm >/dev/null
-sudo systemctl restart litellm
-
-# --- verify: up within 30s, loopback-only, models listed with master key ---
-up=""
-for _ in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:4000/health/liveliness >/dev/null 2>&1; then
-    up=1
-    break
+# Sync from the running server even on a no-op tick so interrupted syncs
+# self-heal. A root timer explicitly drops to the bootstrap user's HOME.
+sync_clients() {
+  local changes unit
+  if [[ -n "${LAVA_CLIENT_USER:-}" && $EUID == 0 ]]; then
+    changes="$(runuser -u "$LAVA_CLIENT_USER" -- bash "$REPO_DIR/scripts/sync-gateway-clients.sh")"
+  else
+    changes="$(bash "$REPO_DIR/scripts/sync-gateway-clients.sh")"
   fi
-  sleep 1
-done
-if [ -z "${up}" ]; then
-  echo "gateway did not come up — check: journalctl -u litellm -n 50" >&2
-  exit 1
-fi
+  while read -r unit; do
+    case "$unit" in
+      opencode-web|dsh-web)
+        echo "30-gateway: updated $unit model list"
+        if systemctl is-active --quiet "$unit"; then
+          sudo systemctl try-restart "$unit"
+        fi ;;
+    esac
+  done <<< "$changes"
+}
 
-if ! ss -tln | grep -q '127\.0\.0\.1:4000'; then
-  echo "gateway not bound to 127.0.0.1:4000" >&2
-  exit 1
-fi
-if ss -tln | grep -qE '(0\.0\.0\.0|\[::\]):4000'; then
-  echo "gateway exposed beyond loopback — refusing" >&2
-  exit 1
-fi
+# --- verify: up within 180s, loopback-only, models listed with master key ---
+# A function (not an inline exit) so the refresh path can roll back when a
+# new catalog installs but fails to serve.
+verify_gateway() {
+  local up="" models model_count deadline=$((SECONDS + 180))
+  while (( SECONDS < deadline )); do
+    if curl -fsS --max-time 2 http://127.0.0.1:4000/health/liveliness >/dev/null 2>&1; then
+      up=1
+      break
+    fi
+    sleep 1
+  done
+  if [ -z "${up}" ]; then
+    echo "gateway did not come up — check: journalctl -u litellm -n 50" >&2
+    return 1
+  fi
 
-# same non-argv rule as every other credential path in this repo
-models="$(sudo sh -c "umask 077; . ${ENV_FILE}; cfg=\$(mktemp); \
-  cat > \"\$cfg\" <<EOF
+  if ! ss -tln | grep '127\.0\.0\.1:4000' >/dev/null; then
+    echo "gateway not bound to 127.0.0.1:4000" >&2
+    return 1
+  fi
+  if ss -tln | grep -E '(0\.0\.0\.0|\[::\]):4000' >/dev/null; then
+    echo "gateway exposed beyond loopback — refusing" >&2
+    return 1
+  fi
+
+  # same non-argv rule as every other credential path in this repo
+  if ! models="$(sudo sh -c "umask 077; . ${ENV_FILE}; cfg=\$(mktemp); \
+    cat > \"\$cfg\" <<EOF
 header = \"Authorization: Bearer \${LITELLM_MASTER_KEY}\"
 EOF
-  curl -fsS -K \"\$cfg\" http://127.0.0.1:4000/v1/models; rc=\$?; rm -f \"\$cfg\"; exit \$rc")"
-model_count="$(printf '%s' "${models}" | jq '.data | length')"
-if [ "${model_count}" -eq 0 ]; then
-  echo "gateway is up but lists zero models — check /opt/lavasec/litellm.yaml" >&2
+    curl -fsS --max-time 20 -K \"\$cfg\" http://127.0.0.1:4000/v1/models; rc=\$?; rm -f \"\$cfg\"; exit \$rc")"; then
+    echo "gateway did not answer /v1/models — check: journalctl -u litellm -n 50" >&2
+    return 1
+  fi
+  model_count="$(printf '%s' "${models}" | jq '.data | length' 2>/dev/null || echo 0)"
+  if [ -z "${model_count}" ] || [ "${model_count}" -eq 0 ]; then
+    echo "gateway is up but lists zero models — check /opt/lavasec/litellm.yaml" >&2
+    return 1
+  fi
+  printf '%s' "${models}" | jq -r '.data[0:5][].id' | sed 's/^/  model: /'
+  echo "30-gateway: OK (${model_count} models, $(/opt/lavasec/venv/bin/litellm --version 2>/dev/null || true))"
+}
+
+# refresh-only with an identical catalog: the live gateway is already serving
+# it, so restarting would interrupt in-flight requests for nothing. Confirm it
+# is healthy, then stop; if it is NOT healthy, fall through and restart.
+config_changed=1
+hook="$REPO_DIR/config/lava_session.py"
+if sudo cmp -s "$rendered" /opt/lavasec/litellm.yaml && sudo cmp -s "$hook" /opt/lavasec/lava_session.py; then
+  config_changed=0
+fi
+if [ -n "${REFRESH_ONLY}" ] && [ "${config_changed}" -eq 0 ] && verify_gateway; then
+  rm -f "${rendered}"
+  echo "30-gateway: catalog unchanged — no restart"
+  sync_clients
+  exit 0
+elif [ -n "${REFRESH_ONLY}" ] && [ "${config_changed}" -eq 0 ]; then
+  echo "30-gateway: catalog unchanged but gateway unhealthy — restarting" >&2
+fi
+
+# snapshot the live catalog so a bad render can be rolled back (refresh-only)
+backup=""
+if [ -n "${REFRESH_ONLY}" ] && sudo test -f /opt/lavasec/litellm.yaml; then
+  backup="$work/previous"
+  sudo cp /opt/lavasec/litellm.yaml "${backup}"
+  if [[ -f /opt/lavasec/lava_session.py ]]; then
+    cp /opt/lavasec/lava_session.py "$work/previous_hook"
+  fi
+fi
+
+sudo install -m 644 "$hook" /opt/lavasec/lava_session.py
+sudo install -m 644 "${rendered}" /opt/lavasec/litellm.yaml
+rm -f "${rendered}"
+if [ -z "${REFRESH_ONLY}" ]; then
+  sudo install -m 644 "${REPO_DIR}/systemd/litellm.service" /etc/systemd/system/litellm.service
+  install_refresh_unit
+  sudo systemctl enable litellm >/dev/null
+fi
+# On a refresh failure, restore the snapshot even if systemd rejects the restart.
+if ! sudo systemctl restart litellm || ! verify_gateway; then
+  if [ -n "${backup}" ] && [ -s "${backup}" ]; then
+    echo "30-gateway: refresh failed — rolling back to the previous catalog" >&2
+    sudo install -m 644 "${backup}" /opt/lavasec/litellm.yaml
+    if [[ -f "$work/previous_hook" ]]; then
+      sudo install -m 644 "$work/previous_hook" /opt/lavasec/lava_session.py
+    fi
+    if sudo systemctl restart litellm && verify_gateway; then
+      echo "30-gateway: rollback OK — previous catalog restored" >&2
+    else
+      echo "30-gateway: rollback ALSO failed — manual attention: journalctl -u litellm -n 50" >&2
+    fi
+  fi
+  rm -f "${backup}"
   exit 1
 fi
-printf '%s' "${models}" | jq -r '.data[0:5][].id' | sed 's/^/  model: /'
-echo "30-gateway: OK (${model_count} models, $(/opt/lavasec/venv/bin/litellm --version 2>/dev/null || true))"
+rm -f "${backup}"
 
-# Structural provider changes (e.g. opencode/* renamed to opencode-zen/* +
-# opencode-go/*) invalidate the model ids pi and opencode persist from a
-# previous run: ~/.bashrc (default model) and ~/.config/opencode/opencode.json.
-# Those are rewritten by their own bootstrap slices, which this refresh path
-# does NOT run — so warn the operator instead of leaving stale clients.
-if grep -q 'opencode-zen\|opencode-go' /opt/lavasec/litellm.yaml; then
-  echo "30-gateway: NOTE — opencode routes changed. If this box already had an" >&2
-  echo "OpenCode install, re-run scripts/40-pi.sh and scripts/55-opencode.sh to" >&2
-  echo "refresh pi's default model (.bashrc) and opencode.json model list." >&2
+# Initial bootstrap writes the client key in the next slice. A normal
+# provider add/rotation can sync immediately if the client key still matches.
+if [[ -n "$REFRESH_ONLY" ]] || {
+    [[ -s "$HOME/.config/lavasec/gateway-key" ]] &&
+    sudo sh -c '. /etc/lavasec/lavasec.env && printf "%s" "$LITELLM_MASTER_KEY"' |
+      cmp -s - <(tr -d '\n' < "$HOME/.config/lavasec/gateway-key")
+}; then
+  sync_clients
 fi
