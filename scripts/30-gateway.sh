@@ -67,7 +67,7 @@ install_refresh_unit() {
   # its working directory may refer back to the checkout after bootstrap.
   sudo install -o root -g root -d -m 755 "$target" "$target/scripts" "$target/config" "$target/config/clients"
   for file in scripts/{30-gateway,catalog-cache,sync-gateway-clients}.sh \
-              config/{litellm.yaml,lava_session.py,catalog.jq,clients/models.jq}; do
+              config/{litellm.yaml,lava_session.py,catalog.jq,clients/models.jq,clients/dsh.jq}; do
     sudo install -o root -g root -m 644 "$REPO_DIR/$file" "$target/$file"
   done
   refresh_unit="$(mktemp)"

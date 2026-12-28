@@ -1,15 +1,7 @@
 # Produce a deployment-owned provider, leaving web settings and sessions alone.
 # JSON is a YAML subset. Never copy litellm_params (may include credentials).
-def limit_or($fallback): if type == "number" and . > 0 then floor else $fallback end;
-[.data[]
- | select((.model_info.mode // "chat") == "chat")
- | select(.model_name | type == "string" and length > 0 and (contains("*") | not))
- | {id: .model_name,
-    contextWindow: (.model_info.max_input_tokens | limit_or(128000)),
-    maxTokens: (.model_info.max_output_tokens | limit_or(8192)),
-    input: (if .model_info.supports_vision == true then ["text","image"] else ["text"] end)}
-] | unique_by(.id)
-| if length == 0 then error("no routable chat models in LiteLLM") else . end
+include "dsh";
+dsh_models
 | [{insert: [{
     id: "llm-pi-ai-lava-gateway",
     name: "@deepseek-ai/dsh-llm-pi-ai/provider",

@@ -81,20 +81,15 @@ fi
 if [[ "$bootstrap" == false && -f "$dsh" ]]; then
   dsh="$(config_target "$dsh")"
   dsh_tmp="$(mktemp "$dsh.XXXXXXXX")"
-  jq -s --arg base "$base" --slurpfile models "$models" '
+  jq -L "$repo/config/clients" -s --arg base "$base" --slurpfile models "$models" '
+    include "dsh";
     if length == 1 and (.[0] | type) == "array" then .[0]
     else error("invalid DSH overlay") end
     | . as $old
     | (.[] | .insert[]?
        | select(.id == "llm-pi-ai-lava-gateway" and .config.provider == "lava-gateway"
                 and .config.baseURL == $base)
-       | .config.models) = ($models[0] | to_entries | map(
-          {id: .key, contextWindow: .value.limit.context, maxTokens: .value.limit.output,
-           input: (.value.modalities.input // ["text"])}
-          # DSH exposes the conversation ID as prompt_cache_key on these models.
-          + (if (.key | startswith("opencode-go/")) then
-               {compat: {maxTokensField: "max_tokens", promptCacheKeyMode: "enabled"}}
-             else {} end)))
+       | .config.models) = ($models[0] | dsh_models)
     | select(. != $old)' "$dsh" > "$dsh_tmp"
 fi
 preserve_mode "$oc" "$oc_tmp"

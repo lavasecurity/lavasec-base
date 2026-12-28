@@ -112,8 +112,8 @@ the existing gateway key at startup. DSH product telemetry and extra
 DeepSeek session-log uploads are disabled. Requests and auxiliary tasks
 still send their inputs to the chosen gateway models.
 
-Run `bash scripts/67-dsh-web.sh` as the regular service user after changing
-the catalog. After rotating `LITELLM_MASTER_KEY`, rerun the full bootstrap
+The gateway automatically syncs the installed DSH catalog.
+After rotating `LITELLM_MASTER_KEY`, rerun the full bootstrap
 or run `bash scripts/30-gateway.sh`, `bash scripts/40-pi.sh`, then
 `bash scripts/67-dsh-web.sh` in order. The middle step refreshes the local
 gateway key that DSH reads at startup.

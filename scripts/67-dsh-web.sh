@@ -49,7 +49,8 @@ trap 'rm -rf "$tmp"' EXIT
 # key nor LiteLLM's upstream credential fields go into argv or the patch.
 printf 'header = "Authorization: Bearer %s"\n' "$(cat "$key")" > "$tmp/auth"
 curl --noproxy '*' -fsS --max-time 30 -K "$tmp/auth" http://127.0.0.1:4000/model/info |
-  jq -e -f "$repo/config/dsh/gateway.jq" > "$tmp/catalog"
+  jq -e --slurpfile md /dev/null -f "$repo/config/clients/models.jq" |
+  jq -L "$repo/config/clients" -e -f "$repo/config/dsh/gateway.jq" > "$tmp/catalog"
 jq -e -f "$repo/config/dsh/default.jq" "$tmp/catalog" > "$tmp/default"
 
 # DSH requires a newer Node than pi and T3. Pin the official archive and
@@ -89,8 +90,19 @@ if ! cmp -s "$tmp/launcher" "$bin"; then
 fi
 # Only the home overlay belongs to bootstrap. Never replace preferences
 # saved in Settings or reset the user's most recently selected model.
-if ! cmp -s "$tmp/catalog" "$state/cordis.patch.yml"; then
-  mv "$tmp/catalog" "$state/cordis.patch.yml"
+catalog_changed=0
+overlay="$state/cordis.patch.yml"
+if [[ -L "$overlay" ]]; then
+  [[ -f "$overlay" ]] || fail "invalid overlay symlink"
+  overlay="$(realpath "$overlay")"
+fi
+if ! cmp -s "$tmp/catalog" "$overlay"; then
+  # Stage beside the real destination, including linked dotfiles.
+  replacement="$(mktemp "$overlay.XXXXXXXX")"
+  if [[ -f "$overlay" ]]; then chmod --reference="$overlay" "$replacement"; fi
+  cat "$tmp/catalog" > "$replacement"
+  mv "$replacement" "$overlay"
+  catalog_changed=1
 fi
 for profile in web headless; do
   dir="$state/profiles/$profile"
@@ -102,7 +114,7 @@ done
 
 # Restarts invalidate the printed login link. Restart only for meaningful
 # changes, including key rotation (metadata only, no hash of the secret).
-stamp="$( { stat -c '%y:%i:%s' "$key" "$release/.installed"; cat "$bin" "$state/cordis.patch.yml"; } | sha256sum | cut -d' ' -f1)"
+stamp="$( { stat -c '%y:%i:%s' "$key" "$release/.installed"; cat "$bin"; } | sha256sum | cut -d' ' -f1)"
 cat > "$tmp/unit" <<EOF
 [Unit]
 Description=DeepSeek Harness web UI (lavasec-base)
@@ -132,6 +144,8 @@ recover_active=0
 if ! sudo cmp -s "$tmp/unit" "$unit"; then
   sudo install -m 644 "$tmp/unit" "$unit"
   sudo systemctl daemon-reload
+  sudo systemctl restart dsh-web
+elif (( catalog_changed )); then
   sudo systemctl restart dsh-web
 elif ! systemctl is-active --quiet dsh-web; then
   sudo systemctl start dsh-web

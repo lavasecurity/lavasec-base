@@ -41,6 +41,10 @@ JSON
 jq -e '.[1].id == "user" and (.[0].insert[0].config.models | length == 2 and
   .[0].compat.promptCacheKeyMode == "enabled" and .[1].input == ["text","image"] and
   .[1].contextWindow == 250000)' "$dsh" >/dev/null
+# Fresh DSH installs and scheduled refreshes must agree, including Go settings.
+jq -e --slurpfile md /dev/null -f config/clients/models.jq "$home/reply" |
+  jq -L config/clients -e -f config/dsh/gateway.jq > "$home/bootstrap"
+diff <(jq '.[0].insert[0].config.models' "$home/bootstrap") <(jq '.[0].insert[0].config.models' "$dsh")
 if grep -q sentinel "$oc" "$dsh"; then exit 1; fi
 [[ -z "$(sync_clients)" ]]
 # Keep links into a dotfiles tree and the target permissions when both
