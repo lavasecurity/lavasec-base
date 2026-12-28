@@ -273,6 +273,7 @@ EOF
     exit 1
   fi
   count=0
+  matched_vision_ids=","
   # \x1f (unit separator), NOT tab: tab is IFS *whitespace*, so bash
   # collapses runs of it and empty fields shift every later value into the
   # wrong variable (observed: cache price landing in max_output_tokens)
@@ -287,6 +288,7 @@ EOF
     model_vision="${vision}"
     case ",${vision_ids}," in
       *",${id},"*)
+        matched_vision_ids+="${id},"
         model_vision=true
         [ "${routing}" = "native" ] && model_routing="custom" ;;
     esac
@@ -320,6 +322,15 @@ EOF
     } >> "${catalog_fragment}"
     count=$((count + 1))
   done <<< "${ids}"
+  # Keep the other routes usable if a provider retires or renames a model.
+  if [[ -n "$vision_ids" ]]; then
+    IFS=, read -r -a expected_vision_ids <<< "$vision_ids"
+    for expected in "${expected_vision_ids[@]}"; do
+      if [[ -n "$expected" && "$matched_vision_ids" != *",$expected,"* ]]; then
+        echo "30-gateway: WARNING: $prefix/$expected missing from catalog, vision override was not applied" >&2
+      fi
+    done
+  fi
   echo "30-gateway: synced ${count} models from ${prefix}"
 done <<< "${PROVIDER_CATALOGS}"
 

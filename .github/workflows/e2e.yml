@@ -160,6 +160,8 @@ jobs:
 
       - name: run the chain
         env:
+          # Exercise the real DSH service without a tailnet identity.
+          DSH_LOOPBACK_ONLY: "1"
           # The seam that lets the whole gateway path run against the mock.
           OLLAMA_BASE: http://127.0.0.1:${{ env.MOCK_PORT }}/v1
         run: |
@@ -184,6 +186,33 @@ jobs:
           echo "e2e: ran ${ran} slices"
           [ "${ran}" -ge 5 ] || { echo "e2e: expected at least 5 runnable slices, ran ${ran}" >&2; rc=1; }
           exit "${rc}"
+
+      - name: verify DSH authentication, repeat install and gateway access
+        env:
+          DSH_LOOPBACK_ONLY: "1"
+        run: |
+          set -euo pipefail
+          if sudo -H bash scripts/67-dsh-web.sh > "${CI_DIR}/root-check.log" 2>&1; then
+            echo "DSH bootstrap unexpectedly ran as root" >&2
+            exit 1
+          fi
+          grep -q 'run as the regular service user' "${CI_DIR}/root-check.log"
+          python3 ci/test-dsh-web.py
+          pid="$(systemctl show dsh-web -p MainPID --value)"
+          bash scripts/67-dsh-web.sh
+          test "$pid" != 0
+          test "$(systemctl show dsh-web -p MainPID --value)" = "$pid"
+          systemctl is-enabled --quiet dsh-web
+          # Simulate a lost private link on an otherwise active unit.
+          : > /run/lavasec-dsh/web.log
+          bash scripts/67-dsh-web.sh
+          test "$(systemctl show dsh-web -p MainPID --value)" != "$pid"
+          python3 ci/test-dsh-web.py
+          before="$(grep -c 'POST /v1/chat/completions' "${CI_DIR}/mock.log")"
+          mkdir -p "${CI_DIR}/dsh-test"
+          (cd "${CI_DIR}/dsh-test" && timeout 120 "$HOME/.local/bin/dsh" --profile headless 'DSH-GATEWAY-OK' >/dev/null)
+          after="$(grep -c 'POST /v1/chat/completions' "${CI_DIR}/mock.log")"
+          test "$after" -gt "$before"
 
       - name: assert gateway shape
         run: |
