@@ -147,6 +147,11 @@ endpoint. Model entries refer to named credentials that resolve environment
 variables at startup. Go and Zen share `OPENCODE_API_KEY` with separate route
 and credential names. Secret values stay out of generated files.
 
+The timer runs from a root-owned snapshot in `/opt/lavasec/catalog-refresh`.
+After updating the checkout, run `bash scripts/30-gateway.sh --install-refresh`
+as the service owner to update that snapshot. Supply the same `OLLAMA_BASE`
+override if using a custom endpoint. A full gateway setup also updates it.
+
 The systemd timer refreshes provider catalogs every six hours with up to
 15 minutes of jitter. A failed discovery retains that provider's previous
 routes when available. A failed gateway health check restores the last

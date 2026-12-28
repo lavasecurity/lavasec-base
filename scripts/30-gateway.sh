@@ -34,6 +34,10 @@ LITELLM_VERSION="${LITELLM_VERSION-1.94.3}"
 # unless the catalog truly changed (so it cannot interrupt in-flight requests
 # for nothing).
 REFRESH_ONLY="${GATEWAY_REFRESH_ONLY:-}"
+if [[ -z "$REFRESH_ONLY" && $EUID == 0 ]]; then
+  echo '30-gateway: run the installer as the regular service owner without sudo' >&2
+  exit 1
+fi
 
 # --- preflight: env file present, locked down, master key real ---
 if [ ! -f "${ENV_FILE}" ]; then
@@ -55,6 +59,54 @@ fi
 if [ -n "${REFRESH_ONLY}" ] && [ ! -x /opt/lavasec/venv/bin/litellm ]; then
   echo "30-gateway: GATEWAY_REFRESH_ONLY set but /opt/lavasec/venv has no litellm — run a full (non-refresh) bootstrap" >&2
   exit 1
+fi
+
+install_refresh_unit() {
+  local target=/opt/lavasec/catalog-refresh file refresh_unit
+  # Install only the timer's runtime dependencies. Neither its code nor
+  # its working directory may refer back to the checkout after bootstrap.
+  sudo install -o root -g root -d -m 755 "$target" "$target/scripts" "$target/config" "$target/config/clients"
+  for file in scripts/{30-gateway,catalog-cache,sync-gateway-clients}.sh \
+              config/{litellm.yaml,lava_session.py,catalog.jq,clients/models.jq}; do
+    sudo install -o root -g root -m 644 "$REPO_DIR/$file" "$target/$file"
+  done
+  refresh_unit="$(mktemp)"
+  cat > "${refresh_unit}" <<EOF
+[Unit]
+Description=Refresh LiteLLM model catalog (lavasec-base)
+Wants=network-online.target
+After=network-online.target litellm.service
+
+[Service]
+Type=oneshot
+# Leave enough time for sequential provider retries, verification and rollback.
+TimeoutStartSec=30min
+WorkingDirectory=${target}
+Environment=GATEWAY_REFRESH_ONLY=1
+Environment=LAVA_CLIENT_USER=$(id -un)
+Environment=OLLAMA_BASE=${OLLAMA_BASE}
+ExecStart=/usr/bin/bash ${target}/scripts/30-gateway.sh
+EOF
+  sudo install -m 644 "${refresh_unit}" /etc/systemd/system/litellm-catalog-refresh.service
+  rm -f "${refresh_unit}"
+  sudo install -m 644 "${REPO_DIR}/systemd/litellm-catalog-refresh.timer" /etc/systemd/system/litellm-catalog-refresh.timer
+  sudo systemctl daemon-reload
+  if [ "${LITELLM_REFRESH_TIMER:-on}" = "off" ]; then
+    sudo systemctl disable --now litellm-catalog-refresh.timer >/dev/null 2>&1 || true
+    echo "30-gateway: catalog-refresh timer disabled (LITELLM_REFRESH_TIMER=off)"
+  else
+    sudo systemctl enable --now litellm-catalog-refresh.timer >/dev/null
+    echo "30-gateway: catalog-refresh timer enabled (every 6h)"
+  fi
+}
+
+# Update an existing timer's root-owned snapshot without reinstalling
+# packages, restarting the live gateway or replacing the model catalog.
+if [[ "${1:-}" == --install-refresh ]]; then
+  [[ -x /opt/lavasec/venv/bin/litellm && -f /opt/lavasec/litellm.yaml ]] ||
+    { echo 'Run the initial gateway setup first' >&2; exit 1; }
+  install_refresh_unit
+  exit 0
 fi
 
 # --- service user + venv ---
@@ -79,7 +131,12 @@ fi
 # shellcheck disable=SC2016  # intentionally unexpanded: evaluated inside
 # the sudo subshell after the env file is sourced
 LANGFUSE_TEST='[ -n "${LANGFUSE_PUBLIC_KEY:-}" ] && [ -n "${LANGFUSE_SECRET_KEY:-}" ] && [ -n "${LANGFUSE_HOST:-}" ]'
-if [[ -z "$REFRESH_ONLY" ]] && sudo sh -c ". ${ENV_FILE} && ${LANGFUSE_TEST}"; then
+tracing=""
+if sudo sh -c ". ${ENV_FILE} && ${LANGFUSE_TEST}"; then
+  if [[ -n "$REFRESH_ONLY" ]] && ! /opt/lavasec/venv/bin/python -I -c 'import langfuse.version' 2>/dev/null; then
+    echo "30-gateway: missing tracing SDK, keeping live config. Run full gateway setup after enabling tracing." >&2
+    exit 1
+  fi
   # Credentials are REGION-SCOPED: the wrong Langfuse host authenticates
   # nowhere, yet litellm logs "callbacks initialized" and returns 200 while
   # every trace export 401s in the background. Verify here so the failure
@@ -103,7 +160,10 @@ EOF
   # pin <3: litellm's integration reads langfuse.version.__version__,
   # which the v3+ SDK moved (AttributeError on EVERY traced request).
   # Override with LANGFUSE_PIN when litellm gains v3 support.
-  sudo /opt/lavasec/venv/bin/pip install -q "${LANGFUSE_PIN:-langfuse<3}"
+  if [[ -z "$REFRESH_ONLY" ]]; then
+    sudo /opt/lavasec/venv/bin/pip install -q "${LANGFUSE_PIN:-langfuse<3}"
+  fi
+  tracing=1
   echo "30-gateway: langfuse tracing enabled ($(/opt/lavasec/venv/bin/pip show langfuse 2>/dev/null | awk '/^Version:/{print $2}'), credentials verified)"
 elif [[ -z "$REFRESH_ONLY" ]] && sudo sh -c ". ${ENV_FILE} && [ -n \"\${LANGFUSE_PUBLIC_KEY:-}\${LANGFUSE_SECRET_KEY:-}\${LANGFUSE_HOST:-}\" ]"; then
   echo "30-gateway: langfuse partially configured — tracing OFF (needs LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY and LANGFUSE_HOST)" >&2
@@ -116,7 +176,7 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 rendered="$work/config"
-rendered_content="$(sudo sh -c "set -a && . ${ENV_FILE} && if ${LANGFUSE_TEST}; then LANGFUSE_ENABLED=1; fi &&
+rendered_content="$(sudo sh -c "set -a && . ${ENV_FILE} && LANGFUSE_ENABLED=${tracing} &&
   if [ -n \"\${OPENCODE_API_KEY:-}\${GENERIC_LOGGER_ENDPOINT:-}\" ]; then LAVA_CALLBACKS=1; fi &&
   set +a && awk '
   /^  # >>> requires / { skip = (ENVIRON[\$4] == \"\"); next }
@@ -306,9 +366,9 @@ sync_clients() {
 # A function (not an inline exit) so the refresh path can roll back when a
 # new catalog installs but fails to serve.
 verify_gateway() {
-  local up="" models model_count
-  for _ in $(seq 1 180); do
-    if curl -fsS http://127.0.0.1:4000/health/liveliness >/dev/null 2>&1; then
+  local up="" models model_count deadline=$((SECONDS + 180))
+  while (( SECONDS < deadline )); do
+    if curl -fsS --max-time 2 http://127.0.0.1:4000/health/liveliness >/dev/null 2>&1; then
       up=1
       break
     fi
@@ -333,7 +393,7 @@ verify_gateway() {
     cat > \"\$cfg\" <<EOF
 header = \"Authorization: Bearer \${LITELLM_MASTER_KEY}\"
 EOF
-    curl -fsS -K \"\$cfg\" http://127.0.0.1:4000/v1/models; rc=\$?; rm -f \"\$cfg\"; exit \$rc")"; then
+    curl -fsS --max-time 20 -K \"\$cfg\" http://127.0.0.1:4000/v1/models; rc=\$?; rm -f \"\$cfg\"; exit \$rc")"; then
     echo "gateway did not answer /v1/models — check: journalctl -u litellm -n 50" >&2
     return 1
   fi
@@ -378,37 +438,8 @@ sudo install -m 644 "${rendered}" /opt/lavasec/litellm.yaml
 rm -f "${rendered}"
 if [ -z "${REFRESH_ONLY}" ]; then
   sudo install -m 644 "${REPO_DIR}/systemd/litellm.service" /etc/systemd/system/litellm.service
-  # catalog-refresh timer: points at THIS checkout (REPO_DIR is box-specific,
-  # so the unit is rendered here rather than shipped static). Refresh-only
-  # runs keep the gateway untouched when nothing changed.
-  refresh_unit="$(mktemp)"
-  cat > "${refresh_unit}" <<EOF
-[Unit]
-Description=Refresh LiteLLM model catalog (lavasec-base)
-Wants=network-online.target
-After=network-online.target litellm.service
-
-[Service]
-Type=oneshot
-WorkingDirectory=${REPO_DIR}
-Environment=LITELLM_VERSION=${LITELLM_VERSION}
-Environment=GATEWAY_REFRESH_ONLY=1
-Environment=LAVA_CLIENT_USER=$(id -un)
-Environment=OLLAMA_BASE=${OLLAMA_BASE}
-ExecStart=/usr/bin/bash ${REPO_DIR}/scripts/30-gateway.sh
-EOF
-  sudo install -m 644 "${refresh_unit}" /etc/systemd/system/litellm-catalog-refresh.service
-  rm -f "${refresh_unit}"
-  sudo install -m 644 "${REPO_DIR}/systemd/litellm-catalog-refresh.timer" /etc/systemd/system/litellm-catalog-refresh.timer
-  sudo systemctl daemon-reload
+  install_refresh_unit
   sudo systemctl enable litellm >/dev/null
-  if [ "${LITELLM_REFRESH_TIMER:-on}" = "off" ]; then
-    sudo systemctl disable --now litellm-catalog-refresh.timer >/dev/null 2>&1 || true
-    echo "30-gateway: catalog-refresh timer disabled (LITELLM_REFRESH_TIMER=off)"
-  else
-    sudo systemctl enable --now litellm-catalog-refresh.timer >/dev/null
-    echo "30-gateway: catalog-refresh timer enabled (every 6h)"
-  fi
 fi
 # On a refresh failure, restore the snapshot even if systemd rejects the restart.
 if ! sudo systemctl restart litellm || ! verify_gateway; then

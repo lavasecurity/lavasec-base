@@ -1,5 +1,5 @@
 # Installed by scripts/30-gateway.sh alongside a generated
-# litellm-catalog-refresh.service (its ExecStart embeds this checkout's path).
+# litellm-catalog-refresh.service using the root-owned runtime snapshot.
 #
 # Every 6h, re-fetch each provider's /models and rewrite the catalog. The
 # service runs 30-gateway.sh with GATEWAY_REFRESH_ONLY=1, so the gateway only
