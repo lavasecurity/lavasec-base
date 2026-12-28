@@ -192,11 +192,11 @@ jobs:
           DSH_LOOPBACK_ONLY: "1"
         run: |
           set -euo pipefail
-          if sudo -H bash scripts/67-dsh-web.sh > "${CI_DIR}/root-check.log" 2>&1; then
+          if root_check="$(sudo -H bash scripts/67-dsh-web.sh 2>&1)"; then
             echo "DSH bootstrap unexpectedly ran as root" >&2
             exit 1
           fi
-          grep -q 'run as the regular service user' "${CI_DIR}/root-check.log"
+          grep -q 'run as the regular service user' <<< "$root_check"
           python3 ci/test-dsh-web.py
           pid="$(systemctl show dsh-web -p MainPID --value)"
           bash scripts/67-dsh-web.sh
