@@ -1,11 +1,19 @@
-# Project /model/info into OpenCode's model map. Only these allowlisted
+# Project /model/info into the shared client map. Only these allowlisted
 # fields can reach either client. litellm_params may contain credentials.
 def positive($fallback):
   if type == "number" and . >= 1 then floor else $fallback end;
 
-# OpenCode and T3 Code need explicit effort variants for a custom provider.
-# Use the installed models.dev cache where available.
-def efforts($name; $info):
+# Treat only explicit route metadata as verified. The OpenCode fallback
+# below may come from another provider or just a boolean capability.
+def declared_efforts($name):
+  if .lava_effort_source != $name or .supports_reasoning == false or
+     (.reasoning_effort_levels | type) != "array"
+  then []
+  else .reasoning_effort_levels
+    | map(strings | select(. as $v | ["none","minimal","low","medium","high","xhigh","max"] | index($v) != null))
+  end;
+
+def opencode_fallback($name; $info):
   ($md[0] // {}) as $db
   | ($name | split("/")) as $parts
   | ($parts[1:] | join("/")) as $id
@@ -34,7 +42,9 @@ if (.data | type) != "array" then error("invalid model catalog") else .data end
 | unique_by(.model_name)
 | if length == 0 then error("no routable chat models") else . end
 | map(.model_name as $name | .model_info as $info
-      | efforts($name; $info) as $levels
+      | ($info | declared_efforts($name)) as $declared
+      | (if ($declared | length) > 0 then $declared
+         else opencode_fallback($name; $info) end) as $levels
       | {key: $name, value: (
           {name: ($name + " (gateway)"),
            limit: {context: ($info.max_input_tokens | positive(128000)),
@@ -45,6 +55,7 @@ if (.data | type) != "array" then error("invalid model catalog") else .data end
           + (if $info.supports_vision == true then
                {attachment: true, modalities: {input: ["text", "image"], output: ["text"]}}
              else {} end)
+          + {effortLevels: $declared}
           + (if ($levels | length) > 0 then
                {variants: (reduce $levels[] as $v ({}; .[$v] = {reasoningEffort: $v}))}
              else {} end)
