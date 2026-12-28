@@ -208,6 +208,25 @@ jobs:
           bash scripts/67-dsh-web.sh
           test "$(systemctl show dsh-web -p MainPID --value)" != "$pid"
           python3 ci/test-dsh-web.py
+
+          # Reject a directory without moving a temporary file inside it.
+          overlay="$HOME/.local/share/lavasec/dsh/home/cordis.patch.yml"
+          mv "$overlay" "$CI_DIR/expected-overlay"
+          mkdir "$overlay"
+          if bad_overlay="$(bash scripts/67-dsh-web.sh 2>&1)"; then
+            echo "DSH accepted an overlay directory" >&2
+            exit 1
+          fi
+          grep -q 'expected a regular overlay file' <<< "$bad_overlay"
+          rmdir "$overlay"
+          # Rebuild through a symlink and preserve the target's read-only mode.
+          printf '[]\n' > "$CI_DIR/linked-overlay"
+          chmod 400 "$CI_DIR/linked-overlay"
+          ln -s "$CI_DIR/linked-overlay" "$overlay"
+          bash scripts/67-dsh-web.sh
+          test -L "$overlay"
+          test "$(stat -Lc %a "$overlay")" = 400
+          cmp "$CI_DIR/expected-overlay" "$overlay"
           before="$(grep -c 'POST /v1/chat/completions' "${CI_DIR}/mock.log")"
           mkdir -p "${CI_DIR}/dsh-test"
           (cd "${CI_DIR}/dsh-test" && timeout 120 "$HOME/.local/bin/dsh" --profile headless 'DSH-GATEWAY-OK' >/dev/null)

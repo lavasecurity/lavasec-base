@@ -40,10 +40,18 @@ fi
 if [[ -e "$bin" || -L "$bin" ]]; then
   grep -qsxF '# lavasec-base DSH launcher' "$bin" || fail "refusing to overwrite $bin"
 fi
+overlay="$state/cordis.patch.yml"
+if [[ -L "$overlay" ]]; then
+  [[ -f "$overlay" ]] || fail "invalid overlay symlink"
+  overlay="$(realpath "$overlay")"
+elif [[ -e "$overlay" && ! -f "$overlay" ]]; then
+  fail "expected a regular overlay file at $overlay"
+fi
 
 mkdir -p "$HOME/.local/bin" "$state" "$release"
 tmp="$(mktemp -d "$base/.install.XXXXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
+replacement=""
+trap 'rm -rf "$tmp"; rm -f -- "$replacement"' EXIT
 
 # Only the allowlisted catalog fields pass through jq. Neither the request
 # key nor LiteLLM's upstream credential fields go into argv or the patch.
@@ -91,17 +99,13 @@ fi
 # Only the home overlay belongs to bootstrap. Never replace preferences
 # saved in Settings or reset the user's most recently selected model.
 catalog_changed=0
-overlay="$state/cordis.patch.yml"
-if [[ -L "$overlay" ]]; then
-  [[ -f "$overlay" ]] || fail "invalid overlay symlink"
-  overlay="$(realpath "$overlay")"
-fi
 if ! cmp -s "$tmp/catalog" "$overlay"; then
   # Stage beside the real destination, including linked dotfiles.
   replacement="$(mktemp "$overlay.XXXXXXXX")"
-  if [[ -f "$overlay" ]]; then chmod --reference="$overlay" "$replacement"; fi
   cat "$tmp/catalog" > "$replacement"
-  mv "$replacement" "$overlay"
+  if [[ -f "$overlay" ]]; then chmod --reference="$overlay" "$replacement"; fi
+  mv -T -- "$replacement" "$overlay"
+  replacement=""
   catalog_changed=1
 fi
 for profile in web headless; do
